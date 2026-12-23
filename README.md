@@ -2,6 +2,8 @@
 
 Bloodline visualizes a Git repository as a living circulatory system in [Blood](https://github.com/anomalyco/blood).
 
+![Bloodline desktop view showing commit 61 of anomalyco/blood](docs/screenshot.png)
+
 A warm white drop anchors a translucent ruby core at the center of the frame. Glowing crimson arteries sweep outward into nested file clusters while commit pulses travel from the heart to the touched files. A scrubbable heartbeat waveform drives playback across commit history.
 
 ## Features
