@@ -1,0 +1,1088 @@
+/// Pure-Blood 2D anti-aliased software rasterizer for Bloodline's circulatory scene and player chrome.
+namespace bloodline
+
+pub struct Canvas {
+    pub w: i32
+    pub h: i32
+    pub px: Vec<u8>
+}
+
+pub fn Canvas.new(w: i32, h: i32) -> Canvas {
+    let total = w.to_u64() * h.to_u64() * 4u64
+    let px: Vec<u8> = Vec.with_capacity<u8>(total)
+    for _ in 0u64..total {
+        px.push(0u8)
+    }
+    Canvas { w, h, px }
+}
+
+pub fn Canvas.fill_bg(mut c: Canvas, r: u8, g: u8, b: u8) {
+    let n = c.w.to_u64() * c.h.to_u64()
+    for i in 0u64..n {
+        let o = i * 4u64
+        c.px[o] = r
+        c.px[o + 1u64] = g
+        c.px[o + 2u64] = b
+        c.px[o + 3u64] = 255u8
+    }
+}
+
+pub fn Canvas.copy_from(mut dst: Canvas, src: Canvas) needs { Host } {
+    Host.copy_bytes(mut dst.px.view_of_mut(), src.px.view_of())
+}
+
+@inline
+pub fn Canvas.blend_px(mut c: Canvas, x: i32, y: i32, r: f64, g: f64, b: f64, a: f64) {
+    if x < 0 || y < 0 || x >= c.w || y >= c.h || a <= 0.001 { return }
+    let alpha = if a >= 1.0 { 1.0 } else { a }
+    let o = (y.to_u64() * c.w.to_u64() + x.to_u64()) * 4u64
+    if alpha >= 0.999 {
+        c.px[o] = clamp_f64(r + 0.5, 0.0, 255.0).to_u8()
+        c.px[o + 1u64] = clamp_f64(g + 0.5, 0.0, 255.0).to_u8()
+        c.px[o + 2u64] = clamp_f64(b + 0.5, 0.0, 255.0).to_u8()
+        c.px[o + 3u64] = 255u8
+    } else {
+        let inv = 1.0 - alpha
+        let dr = c.px[o].to_f64()
+        let dg = c.px[o + 1u64].to_f64()
+        let db = c.px[o + 2u64].to_f64()
+        c.px[o] = clamp_f64(r * alpha + dr * inv + 0.5, 0.0, 255.0).to_u8()
+        c.px[o + 1u64] = clamp_f64(g * alpha + dg * inv + 0.5, 0.0, 255.0).to_u8()
+        c.px[o + 2u64] = clamp_f64(b * alpha + db * inv + 0.5, 0.0, 255.0).to_u8()
+        c.px[o + 3u64] = 255u8
+    }
+}
+
+/// Anti-aliased filled circle in pixel coordinates.
+pub fn Canvas.disk_px(mut c: Canvas, cx: f64, cy: f64, rad: f64, r: f64, g: f64, b: f64, a: f64) {
+    if rad <= 0.0 || a <= 0.001 { return }
+    // Subpixel particles keep proper area coverage instead of disappearing or blooming
+    let eff_r = if rad < 0.55 { 0.55 } else { rad }
+    let eff_a = if rad < 0.55 { a * (rad / 0.55) * (rad / 0.55) } else { a }
+    let x0 = std.f64.floor(cx - eff_r - 1.0).to_i64().to_i32()
+    let x1 = std.f64.ceil(cx + eff_r + 1.0).to_i64().to_i32()
+    let y0 = std.f64.floor(cy - eff_r - 1.0).to_i64().to_i32()
+    let y1 = std.f64.ceil(cy + eff_r + 1.0).to_i64().to_i32()
+    let ix0 = if x0 < 0 { 0 } else { x0 }
+    let ix1 = if x1 >= c.w { c.w - 1 } else { x1 }
+    let iy0 = if y0 < 0 { 0 } else { y0 }
+    let iy1 = if y1 >= c.h { c.h - 1 } else { y1 }
+    let max_d = eff_r + 0.65
+    let max_d2 = max_d * max_d
+
+    let y = iy0
+    while y <= iy1 {
+        let dy = y.to_f64() + 0.5 - cy
+        let dy2 = dy * dy
+        let x = ix0
+        while x <= ix1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let d2 = dx * dx + dy2
+            if d2 <= max_d2 {
+                let d = std.f64.sqrt(d2)
+                let cov = clamp_f64(eff_r + 0.5 - d, 0.0, 1.0)
+                if cov > 0.002 {
+                    c.blend_px(x, y, r, g, b, eff_a * cov)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// 4-stop smooth radial glow matching bloodline.html: [[0,1],[.22,.54],[.55,.14],[1,0]].
+pub fn Canvas.glow_px(mut c: Canvas, cx: f64, cy: f64, rad: f64, r: f64, g: f64, b: f64, a: f64) {
+    if rad <= 0.5 || a <= 0.001 { return }
+    let x0 = std.f64.floor(cx - rad).to_i64().to_i32()
+    let x1 = std.f64.ceil(cx + rad).to_i64().to_i32()
+    let y0 = std.f64.floor(cy - rad).to_i64().to_i32()
+    let y1 = std.f64.ceil(cy + rad).to_i64().to_i32()
+    let ix0 = if x0 < 0 { 0 } else { x0 }
+    let ix1 = if x1 >= c.w { c.w - 1 } else { x1 }
+    let iy0 = if y0 < 0 { 0 } else { y0 }
+    let iy1 = if y1 >= c.h { c.h - 1 } else { y1 }
+    let r2 = rad * rad
+    let inv_r = 1.0 / rad
+
+    let y = iy0
+    while y <= iy1 {
+        let dy = y.to_f64() + 0.5 - cy
+        let dy2 = dy * dy
+        let x = ix0
+        while x <= ix1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let d2 = dx * dx + dy2
+            if d2 < r2 {
+                let f = std.f64.sqrt(d2) * inv_r
+                let l = if f <= 0.22 {
+                    1.0 - (f / 0.22) * 0.46
+                } else if f <= 0.55 {
+                    0.54 - ((f - 0.22) / 0.33) * 0.40
+                } else {
+                    0.14 * (1.0 - (f - 0.55) / 0.45)
+                }
+                let aa = a * l
+                if aa > 0.002 {
+                    c.blend_px(x, y, r, g, b, aa)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+/// Anti-aliased stroked ring outline in pixel coordinates.
+pub fn Canvas.ring_px(mut c: Canvas, cx: f64, cy: f64, rad: f64, line_w: f64, r: f64, g: f64, b: f64, a: f64) {
+    if rad <= 0.0 || line_w <= 0.0 || a <= 0.001 { return }
+    let half_w = line_w * 0.5
+    let outer = rad + half_w + 1.0
+    let inner = max_f64(0.0, rad - half_w - 1.0)
+    let outer2 = outer * outer
+    let inner2 = inner * inner
+    let x0 = std.f64.floor(cx - outer).to_i64().to_i32()
+    let x1 = std.f64.ceil(cx + outer).to_i64().to_i32()
+    let y0 = std.f64.floor(cy - outer).to_i64().to_i32()
+    let y1 = std.f64.ceil(cy + outer).to_i64().to_i32()
+    let ix0 = if x0 < 0 { 0 } else { x0 }
+    let ix1 = if x1 >= c.w { c.w - 1 } else { x1 }
+    let iy0 = if y0 < 0 { 0 } else { y0 }
+    let iy1 = if y1 >= c.h { c.h - 1 } else { y1 }
+
+    let y = iy0
+    while y <= iy1 {
+        let dy = y.to_f64() + 0.5 - cy
+        let dy2 = dy * dy
+        let x = ix0
+        while x <= ix1 {
+            let dx = x.to_f64() + 0.5 - cx
+            let d2 = dx * dx + dy2
+            if d2 <= outer2 && d2 >= inner2 {
+                let d = std.f64.sqrt(d2)
+                let dist_ring = std.f64.abs(d - rad)
+                let cov = clamp_f64(half_w + 0.5 - dist_ring, 0.0, 1.0)
+                if cov > 0.002 {
+                    c.blend_px(x, y, r, g, b, a * cov)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+}
+
+@derive(Copy)
+pub struct HeartMask {
+    pub active: bool = false
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub r2: f64 = 0.0
+}
+
+pub fn HeartMask.none() -> HeartMask {
+    HeartMask {}
+}
+
+/// Anti-aliased single line segment in pixel coordinates, optionally excluding a circular heart mask.
+pub fn Canvas.segment_px(
+    mut c: Canvas,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+    line_w: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+    skip_start_cap: bool,
+    mask: HeartMask,
+) {
+    if line_w <= 0.0 || a <= 0.001 { return }
+    let half_w = max_f64(0.35, line_w * 0.5)
+    let eff_a = if line_w < 0.7 { a * (line_w / 0.7) } else { a }
+    let pad = half_w + 1.2
+    let min_x = std.f64.floor(min_f64(x0, x1) - pad).to_i64().to_i32()
+    let max_x = std.f64.ceil(max_f64(x0, x1) + pad).to_i64().to_i32()
+    let min_y = std.f64.floor(min_f64(y0, y1) - pad).to_i64().to_i32()
+    let max_y = std.f64.ceil(max_f64(y0, y1) + pad).to_i64().to_i32()
+    let ix0 = if min_x < 0 { 0 } else { min_x }
+    let ix1 = if max_x >= c.w { c.w - 1 } else { max_x }
+    let iy0 = if min_y < 0 { 0 } else { min_y }
+    let iy1 = if max_y >= c.h { c.h - 1 } else { max_y }
+    let vx = x1 - x0
+    let vy = y1 - y0
+    let len2 = vx * vx + vy * vy
+    let inv_len2 = if len2 > 1e-9 { 1.0 / len2 } else { 0.0 }
+    let max_d = half_w + 0.65
+    let max_d2 = max_d * max_d
+
+    let py = iy0
+    while py <= iy1 {
+        let fy = py.to_f64() + 0.5
+        let px = ix0
+        while px <= ix1 {
+            let fx = px.to_f64() + 0.5
+            if mask.active {
+                let hdx = fx - mask.x
+                let hdy = fy - mask.y
+                if hdx * hdx + hdy * hdy < mask.r2 {
+                    px += 1
+                    continue
+                }
+            }
+            let wx = fx - x0
+            let wy = fy - y0
+            let raw_t = (wx * vx + wy * vy) * inv_len2
+            if skip_start_cap && raw_t < 0.0 {
+                px += 1
+                continue
+            }
+            let t = clamp_f64(raw_t, 0.0, 1.0)
+            let dx = wx - vx * t
+            let dy = wy - vy * t
+            let d2 = dx * dx + dy * dy
+            if d2 <= max_d2 {
+                let d = std.f64.sqrt(d2)
+                let cov = clamp_f64(half_w + 0.5 - d, 0.0, 1.0)
+                if cov > 0.002 {
+                    c.blend_px(px, py, r, g, b, eff_a * cov)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Anti-aliased polyline in pixel coordinates.
+pub fn Canvas.polyline_px(
+    mut c: Canvas,
+    pts: [Pt],
+    line_w: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+    mask: HeartMask,
+) {
+    let n = pts.len
+    if n < 2u64 { return }
+    for i in 0u64..(n - 1u64) {
+        let p0 = pts[i]
+        let p1 = pts[i + 1u64]
+        c.segment_px(p0.x, p0.y, p1.x, p1.y, line_w, r, g, b, a, i > 0u64, mask)
+    }
+}
+
+/// Draws a soft Gaussian shadow halo around a polyline (for glowing arteries) without double-blending seams.
+pub fn Canvas.polyline_shadow_px(
+    mut c: Canvas,
+    pts: [Pt],
+    radii: [f64],
+    blur_px: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+    mask: HeartMask,
+) {
+    let n = pts.len
+    if n < 2u64 || blur_px <= 0.5 || a <= 0.001 { return }
+    let min_xf = pts[0u64].x
+    let max_xf = pts[0u64].x
+    let min_yf = pts[0u64].y
+    let max_yf = pts[0u64].y
+    let max_rad = 0.0
+    for i in 0u64..n {
+        let p = pts[i]
+        if p.x < min_xf { min_xf = p.x }
+        if p.x > max_xf { max_xf = p.x }
+        if p.y < min_yf { min_yf = p.y }
+        if p.y > max_yf { max_yf = p.y }
+        if i < radii.len && radii[i] > max_rad { max_rad = radii[i] }
+    }
+    let reach = max_rad + blur_px * 1.85
+    let ix0 = max_f64(0.0, std.f64.floor(min_xf - reach)).to_i64().to_i32()
+    let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(max_xf + reach)).to_i64().to_i32()
+    let iy0 = max_f64(0.0, std.f64.floor(min_yf - reach)).to_i64().to_i32()
+    let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(max_yf + reach)).to_i64().to_i32()
+    let sigma = blur_px * 0.55
+    let inv_s2 = 1.0 / (sigma * sigma)
+
+    // Precompute segment vectors and local AABBs for tight inner loop
+    let seg_n = n - 1u64
+    let svx: Vec<f64> = Vec.with_capacity<f64>(seg_n)
+    let svy: Vec<f64> = Vec.with_capacity<f64>(seg_n)
+    let sinv: Vec<f64> = Vec.with_capacity<f64>(seg_n)
+    let smin_x: Vec<f64> = Vec.with_capacity<f64>(seg_n)
+    let smax_x: Vec<f64> = Vec.with_capacity<f64>(seg_n)
+    let smin_y: Vec<f64> = Vec.with_capacity<f64>(seg_n)
+    let smax_y: Vec<f64> = Vec.with_capacity<f64>(seg_n)
+    for i in 0u64..seg_n {
+        let p0 = pts[i]
+        let p1 = pts[i + 1u64]
+        let vx = p1.x - p0.x
+        let vy = p1.y - p0.y
+        let l2 = vx * vx + vy * vy
+        svx.push(vx)
+        svy.push(vy)
+        sinv.push(if l2 > 1e-9 { 1.0 / l2 } else { 0.0 })
+        smin_x.push(min_f64(p0.x, p1.x) - reach)
+        smax_x.push(max_f64(p0.x, p1.x) + reach)
+        smin_y.push(min_f64(p0.y, p1.y) - reach)
+        smax_y.push(max_f64(p0.y, p1.y) + reach)
+    }
+
+    let reach2 = reach * reach
+    let py = iy0
+    while py <= iy1 {
+        let fy = py.to_f64() + 0.5
+        let px = ix0
+        while px <= ix1 {
+            let fx = px.to_f64() + 0.5
+            if mask.active {
+                let hdx = fx - mask.x
+                let hdy = fy - mask.y
+                if hdx * hdx + hdy * hdy < mask.r2 {
+                    px += 1
+                    continue
+                }
+            }
+            let best_sd = 1e9
+            for i in 0u64..seg_n {
+                if fx < smin_x[i] || fx > smax_x[i] || fy < smin_y[i] || fy > smax_y[i] { continue }
+                let p0 = pts[i]
+                let wx = fx - p0.x
+                let wy = fy - p0.y
+                let t = clamp_f64((wx * svx[i] + wy * svy[i]) * sinv[i], 0.0, 1.0)
+                let dx = wx - svx[i] * t
+                let dy = wy - svy[i] * t
+                let d2 = dx * dx + dy * dy
+                if d2 < reach2 {
+                    let rad_t = if i + 1u64 < radii.len {
+                        radii[i] + (radii[i + 1u64] - radii[i]) * t
+                    } else {
+                        max_rad
+                    }
+                    let sd = std.f64.sqrt(d2) - rad_t
+                    if sd < best_sd { best_sd = sd }
+                }
+            }
+            if best_sd < blur_px * 1.85 {
+                let fall = if best_sd <= 0.0 {
+                    1.0
+                } else {
+                    std.f64.exp(-(best_sd * best_sd) * inv_s2)
+                }
+                let aa = a * fall
+                if aa > 0.002 {
+                    c.blend_px(px, py, r, g, b, aa)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Tapered organic ribbon matching bloodline.html's taper(c, P, width, color).
+pub fn Canvas.taper_px(
+    mut c: Canvas,
+    pts: [Pt],
+    width_px: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+) {
+    let n = pts.len
+    if n < 2u64 || width_px <= 0.0 || a <= 0.001 { return }
+    let radii: Vec<f64> = Vec.with_capacity<f64>(n)
+    let nf = n.to_f64()
+    for i in 0u64..n {
+        let fi = i.to_f64()
+        let d = width_px * (1.0 - 0.82 * fi / nf) * (0.5 + 0.048 * std.f64.sin(fi * 0.43))
+        radii.push(max_f64(0.2, d))
+    }
+    for i in 0u64..(n - 1u64) {
+        let p0 = pts[i]
+        let p1 = pts[i + 1u64]
+        let r0 = radii[i]
+        let r1 = radii[i + 1u64]
+        let max_r = max_f64(r0, r1)
+        let pad = max_r + 1.2
+        let ix0 = max_f64(0.0, std.f64.floor(min_f64(p0.x, p1.x) - pad)).to_i64().to_i32()
+        let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(max_f64(p0.x, p1.x) + pad)).to_i64().to_i32()
+        let iy0 = max_f64(0.0, std.f64.floor(min_f64(p0.y, p1.y) - pad)).to_i64().to_i32()
+        let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(max_f64(p0.y, p1.y) + pad)).to_i64().to_i32()
+        let vx = p1.x - p0.x
+        let vy = p1.y - p0.y
+        let l2 = vx * vx + vy * vy
+        let inv_l2 = if l2 > 1e-9 { 1.0 / l2 } else { 0.0 }
+        let skip_start = i > 0u64 && a < 0.99
+
+        let py = iy0
+        while py <= iy1 {
+            let fy = py.to_f64() + 0.5
+            let px = ix0
+            while px <= ix1 {
+                let fx = px.to_f64() + 0.5
+                let wx = fx - p0.x
+                let wy = fy - p0.y
+                let raw_t = (wx * vx + wy * vy) * inv_l2
+                if skip_start && raw_t < 0.0 {
+                    px += 1
+                    continue
+                }
+                let t = clamp_f64(raw_t, 0.0, 1.0)
+                let dx = wx - vx * t
+                let dy = wy - vy * t
+                let rad_t = r0 + (r1 - r0) * t
+                let d2 = dx * dx + dy * dy
+                let lim = rad_t + 0.65
+                if d2 <= lim * lim {
+                    let sd = std.f64.sqrt(d2) - rad_t
+                    let cov = clamp_f64(0.5 - sd, 0.0, 1.0)
+                    if cov > 0.002 {
+                        c.blend_px(px, py, r, g, b, a * cov)
+                    }
+                }
+                px += 1
+            }
+            py += 1
+        }
+    }
+}
+
+/// Filled rectangle in pixel coordinates.
+pub fn Canvas.fill_rect_px(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, r: f64, g: f64, b: f64, a: f64) {
+    if w <= 0.0 || h <= 0.0 || a <= 0.001 { return }
+    let ix0 = max_f64(0.0, std.f64.floor(x)).to_i64().to_i32()
+    let iy0 = max_f64(0.0, std.f64.floor(y)).to_i64().to_i32()
+    let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(x + w) - 1.0).to_i64().to_i32()
+    let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(y + h) - 1.0).to_i64().to_i32()
+    let py = iy0
+    while py <= iy1 {
+        let px = ix0
+        while px <= ix1 {
+            c.blend_px(px, py, r, g, b, a)
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// SDF rounded rectangle with optional border stroke in pixel coordinates.
+pub fn Canvas.round_rect_px(
+    mut c: Canvas,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    rad: f64,
+    fr: f64,
+    fg: f64,
+    fb: f64,
+    fa: f64,
+    bw: f64,
+    br: f64,
+    bg: f64,
+    bb: f64,
+    ba: f64,
+) {
+    if w <= 0.0 || h <= 0.0 { return }
+    let rr = min_f64(rad, min_f64(w, h) * 0.5)
+    let cx = x + w * 0.5
+    let cy = y + h * 0.5
+    let bx = w * 0.5 - rr
+    let by = h * 0.5 - rr
+    let pad = bw + 1.5
+    let ix0 = max_f64(0.0, std.f64.floor(x - pad)).to_i64().to_i32()
+    let iy0 = max_f64(0.0, std.f64.floor(y - pad)).to_i64().to_i32()
+    let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(x + w + pad)).to_i64().to_i32()
+    let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(y + h + pad)).to_i64().to_i32()
+
+    let py = iy0
+    while py <= iy1 {
+        let qy = std.f64.abs(py.to_f64() + 0.5 - cy) - by
+        let oy = max_f64(qy, 0.0)
+        let px = ix0
+        while px <= ix1 {
+            let qx = std.f64.abs(px.to_f64() + 0.5 - cx) - bx
+            let ox = max_f64(qx, 0.0)
+            let sd = hypot_f64(ox, oy) + min_f64(max_f64(qx, qy), 0.0) - rr
+            if fa > 0.001 {
+                let fill_cov = clamp_f64(0.5 - sd, 0.0, 1.0)
+                if fill_cov > 0.002 {
+                    c.blend_px(px, py, fr, fg, fb, fa * fill_cov)
+                }
+            }
+            if bw > 0.0 && ba > 0.001 {
+                let bd = std.f64.abs(sd) - bw * 0.5
+                let b_cov = clamp_f64(0.5 - bd, 0.0, 1.0)
+                if b_cov > 0.002 {
+                    c.blend_px(px, py, br, bg, bb, ba * b_cov)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Filled convex triangle in pixel coordinates (used for play/prev/next icons).
+pub fn Canvas.triangle_px(mut c: Canvas, a: Pt, b: Pt, p: Pt, r: f64, g: f64, bl: f64, alpha: f64) {
+    let ix0 = max_f64(0.0, std.f64.floor(min_f64(a.x, min_f64(b.x, p.x)) - 1.0)).to_i64().to_i32()
+    let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(max_f64(a.x, max_f64(b.x, p.x)) + 1.0)).to_i64().to_i32()
+    let iy0 = max_f64(0.0, std.f64.floor(min_f64(a.y, min_f64(b.y, p.y)) - 1.0)).to_i64().to_i32()
+    let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(max_f64(a.y, max_f64(b.y, p.y)) + 1.0)).to_i64().to_i32()
+
+    let area = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
+    let sign = if area >= 0.0 { 1.0 } else { -1.0 }
+    let e0x = b.x - a.x
+    let e0y = b.y - a.y
+    let l0 = max_f64(1e-6, hypot_f64(e0x, e0y))
+    let e1x = p.x - b.x
+    let e1y = p.y - b.y
+    let l1 = max_f64(1e-6, hypot_f64(e1x, e1y))
+    let e2x = a.x - p.x
+    let e2y = a.y - p.y
+    let l2 = max_f64(1e-6, hypot_f64(e2x, e2y))
+
+    let py = iy0
+    while py <= iy1 {
+        let fy = py.to_f64() + 0.5
+        let px = ix0
+        while px <= ix1 {
+            let fx = px.to_f64() + 0.5
+            let d0 = sign * (e0x * (fy - a.y) - e0y * (fx - a.x)) / l0
+            let d1 = sign * (e1x * (fy - b.y) - e1y * (fx - b.x)) / l1
+            let d2 = sign * (e2x * (fy - p.y) - e2y * (fx - p.x)) / l2
+            let dmin = min_f64(d0, min_f64(d1, d2))
+            let cov = clamp_f64(dmin + 0.5, 0.0, 1.0)
+            if cov > 0.002 {
+                c.blend_px(px, py, r, g, bl, alpha * cov)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Signed distance to the exact Bloodline teardrop centered at (0, 0) in canonical drop coordinates:
+/// M-1.6 -24 Q0 -27 1.6 -24 L15 0 A17.5 17.5 0 1 1 -15 0 Z
+priv fn drop_sdf(lx: f64, ly: f64) -> f64 {
+    // Bottom bulb circle centered at (0, 9.013878) with radius 17.5
+    let cy = 9.013878
+    let rad = 17.5
+    let d_circle = hypot_f64(lx, ly - cy) - rad
+
+    // Upper symmetric cone from (±15, 0) to tip (0, -25.5) with rounded tip radius ~1.65
+    let ax = std.f64.abs(lx)
+    // Outward normal of edge from (15, 0) to (1.6, -24): dx = -13.4, dy = -24 -> normal = (24, -13.4) / 27.487
+    let nx = 24.0 / 27.48745
+    let ny = -13.4 / 27.48745
+    let d_edge = (ax - 15.0) * nx + ly * ny
+    let d_tip = hypot_f64(ax, ly + 23.6) - 1.85
+    let d_top = if ly < -23.6 {
+        d_tip
+    } else if ly > cy {
+        d_circle
+    } else {
+        max_f64(d_edge, -ly - 25.45)
+    }
+    // Smooth union of bulb and upper cone
+    if ly >= 0.0 {
+        d_circle
+    } else {
+        min_f64(d_circle, max_f64(d_top, ly - cy))
+    }
+}
+
+/// Draws the Bloodline teardrop at pixel center (cx, cy) scaled by `sc` (1.0 = canonical 35px wide × 52px tall).
+pub fn Canvas.blood_drop_px(
+    mut c: Canvas,
+    cx: f64,
+    cy: f64,
+    sc: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    shadow_blur_px: f64,
+    sr: f64,
+    sg: f64,
+    sb: f64,
+) {
+    if sc <= 0.01 { return }
+    let pad = 30.0 * sc + shadow_blur_px * 2.0
+    let ix0 = max_f64(0.0, std.f64.floor(cx - pad)).to_i64().to_i32()
+    let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(cx + pad)).to_i64().to_i32()
+    let iy0 = max_f64(0.0, std.f64.floor(cy - pad)).to_i64().to_i32()
+    let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(cy + pad)).to_i64().to_i32()
+    let inv_sc = 1.0 / sc
+    let sigma = max_f64(1.0, shadow_blur_px * 0.55)
+    let inv_s2 = 1.0 / (sigma * sigma)
+
+    let py = iy0
+    while py <= iy1 {
+        let ly = (py.to_f64() + 0.5 - cy) * inv_sc
+        let px = ix0
+        while px <= ix1 {
+            let lx = (px.to_f64() + 0.5 - cx) * inv_sc
+            let sd_px = drop_sdf(lx, ly) * sc
+            if shadow_blur_px > 0.5 && sd_px > -1.0 && sd_px < shadow_blur_px * 2.2 {
+                let sdist = max_f64(0.0, sd_px)
+                let sa = 0.72 * std.f64.exp(-(sdist * sdist) * inv_s2)
+                if sa > 0.002 {
+                    c.blend_px(px, py, sr, sg, sb, sa)
+                }
+            }
+            if sd_px < 0.75 {
+                let cov = clamp_f64(0.5 - sd_px, 0.0, 1.0)
+                if cov > 0.002 {
+                    c.blend_px(px, py, r, g, b, cov)
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Evaluates the exact 5-stop ruby sphere gradient from bloodline.html:
+/// [0: #941123, 0.46: #820519, 0.79: #ad061d, 0.955: #eb0a26, 1.0: #ff5960]
+priv fn ruby_stop(t: f64) -> (f64, f64, f64) {
+    let q = clamp_f64(t, 0.0, 1.0)
+    if q <= 0.46 {
+        let u = q / 0.46
+        (148.0 + (130.0 - 148.0) * u, 17.0 + (5.0 - 17.0) * u, 35.0 + (25.0 - 35.0) * u)
+    } else if q <= 0.79 {
+        let u = (q - 0.46) / 0.33
+        (130.0 + (173.0 - 130.0) * u, 5.0 + (6.0 - 5.0) * u, 25.0 + (29.0 - 25.0) * u)
+    } else if q <= 0.955 {
+        let u = (q - 0.79) / 0.165
+        (173.0 + (235.0 - 173.0) * u, 6.0 + (10.0 - 6.0) * u, 29.0 + (38.0 - 29.0) * u)
+    } else {
+        let u = (q - 0.955) / 0.045
+        (235.0 + (255.0 - 235.0) * u, 10.0 + (89.0 - 10.0) * u, 38.0 + (96.0 - 38.0) * u)
+    }
+}
+
+/// Draws the translucent ruby sphere core with off-center radial gradient and scarlet rim shadow.
+pub fn Canvas.ruby_sphere_px(mut c: Canvas, cx: f64, cy: f64, rad_px: f64, unit_px: f64, blur_px: f64) {
+    let reach = rad_px + blur_px * 2.0
+    let ix0 = max_f64(0.0, std.f64.floor(cx - reach)).to_i64().to_i32()
+    let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(cx + reach)).to_i64().to_i32()
+    let iy0 = max_f64(0.0, std.f64.floor(cy - reach)).to_i64().to_i32()
+    let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(cy + reach)).to_i64().to_i32()
+    let sigma = max_f64(1.0, blur_px * 0.55)
+    let inv_s2 = 1.0 / (sigma * sigma)
+
+    // Off-center gradient center matching createRadialGradient(x-12, y-20, 1, x, y, radius)
+    let fx0 = cx - 12.0 * unit_px
+    let fy0 = cy - 20.0 * unit_px
+    let r0 = 1.0 * unit_px
+    let dcx = cx - fx0
+    let dcy = cy - fy0
+    let dr = rad_px - r0
+    let qa = dcx * dcx + dcy * dcy - dr * dr
+
+    let py = iy0
+    while py <= iy1 {
+        let fy = py.to_f64() + 0.5
+        let px = ix0
+        while px <= ix1 {
+            let fx = px.to_f64() + 0.5
+            let d = hypot_f64(fx - cx, fy - cy)
+            let sd = d - rad_px
+            if sd > -1.0 && sd < blur_px * 2.0 {
+                let sdist = max_f64(0.0, sd)
+                let sa = 0.85 * std.f64.exp(-(sdist * sdist) * inv_s2)
+                if sa > 0.002 {
+                    c.blend_px(px, py, 255.0, 11.0, 48.0, sa)
+                }
+            }
+            if sd < 0.75 {
+                let cov = clamp_f64(0.5 - sd, 0.0, 1.0)
+                // Solve radial gradient parameter t in [0, 1]
+                let px0 = fx - fx0
+                let py0 = fy - fy0
+                let qb = -2.0 * (px0 * dcx + py0 * dcy + r0 * dr)
+                let qc = px0 * px0 + py0 * py0 - r0 * r0
+                let disc = max_f64(0.0, qb * qb - 4.0 * qa * qc)
+                let t = if std.f64.abs(qa) > 1e-6 {
+                    (-qb - std.f64.sqrt(disc)) / (2.0 * qa)
+                } else {
+                    d / rad_px
+                }
+                let col = ruby_stop(t)
+                c.blend_px(px, py, col.0, col.1, col.2, cov)
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+/// Converts scene coordinates (x, y) into physical pixel coordinates.
+@inline
+pub fn to_pix(m: UiMetrics, sx: f64, sy: f64) -> Pt {
+    Pt {
+        x: (sx * m.scene_scale + m.scene_ox) * m.scale,
+        y: (sy * m.scene_scale + m.scene_oy) * m.scale,
+    }
+}
+
+pub fn pts_to_pix(m: UiMetrics, pts: [Pt]) -> Vec<Pt> {
+    let out: Vec<Pt> = Vec.with_capacity<Pt>(pts.len)
+    for p in pts {
+        out.push(to_pix(m, p.x, p.y))
+    }
+    out
+}
+
+/// Bakes the static circulatory system plate matching bloodline.html's paint() function.
+pub fn bake_plate(
+    ds: RepoDataset,
+    m: UiMetrics,
+) -> (Canvas, Vec<Cluster>, Map<str, u64>, Vec<AmbientSpark>, Map<str, FilePoint>) {
+    let plate = Canvas.new(m.pix_w, m.pix_h)
+    plate.fill_bg(9u8, 6u8, 7u8) // #090607
+
+    let rng = Rng.new(79u32)
+    let ambient: Vec<AmbientSpark> = []
+    let (clusters, lookup) = build_clusters(ds, m.compact_canvas)
+    let origin = Pt { x: m.origin_x, y: m.origin_y }
+    let unit = m.scene_scale * m.scale
+    let op = to_pix(m, origin.x, origin.y)
+
+    // Warm wine-colored haze near the center
+    plate.glow_px(op.x, op.y, 674.0 * unit, 67.0, 5.0, 16.0, 0.46)
+
+    // 15,000 fine ambient red dust flecks
+    for _ in 0u64..15000u64 {
+        let rx = rng.next() * 1400.0 - 60.0
+        let ry = rng.next() * 980.0 - 140.0
+        let u = rng.next()
+        let rad = 0.17 + u * u * u * u * u * 1.35
+        let v = rng.next()
+        let alpha = 0.04 + 0.38 * v * v * v
+        let p = to_pix(m, rx, ry)
+        plate.disk_px(p.x, p.y, rad * unit, 235.0, 50.0, 62.0, alpha)
+    }
+
+    // 250 soft out-of-focus red pinpoints
+    for _ in 0u64..250u64 {
+        let rx = rng.next() * 1280.0
+        let ry = rng.next() * 760.0
+        let u = rng.next()
+        let rad = 2.0 + u * u * 14.0
+        let alpha = rng.next() * 0.35
+        let p = to_pix(m, rx, ry)
+        plate.glow_px(p.x, p.y, rad * unit, 245.0, 20.0, 42.0, alpha)
+    }
+
+    // Main arteries (reverse order over non-root clusters, matching bloodline.html)
+    let non_root = if clusters.len() > 0u64 { clusters.len() - 1u64 } else { 0u64 }
+    let parent_map: [u64; 5] = [3u64, 1u64, 3u64, 2u64, 0u64]
+    for step in 0u64..non_root {
+        let idx = non_root - 1u64 - step
+        let cx = clusters[idx].x
+        let cy = clusters[idx].y
+        let cr = clusters[idx].r
+        let ck = clusters[idx].k
+        let cl = clusters[idx].l
+
+        let path = make_river(origin, Pt { x: cx, y: cy }, ck, cl, 4.1, mut rng)
+        if idx >= 8u64 && idx - 8u64 < 5u64 {
+            let pidx = parent_map[idx - 8u64]
+            if pidx < non_root {
+                let pc = clusters[pidx]
+                let trunk = make_river(origin, Pt { x: pc.x, y: pc.y }, pc.k, pc.l, 3.0, mut rng)
+                let at_split = if idx == 8u64 { 19u64 } else { 32u64 }
+                let split_pt = trunk[at_split]
+                let branch = make_river(split_pt, Pt { x: cx, y: cy }, ck * 0.5, cl * 0.5, 2.0, mut rng)
+                let forked: Vec<Pt> = Vec.with_capacity<Pt>(at_split + branch.len())
+                for ti in 0u64..at_split {
+                    forked.push(trunk[ti])
+                }
+                for bp in branch {
+                    forked.push(bp)
+                }
+                path = forked
+            }
+        }
+        clusters[idx].path = path.clone()
+
+        let width = if idx < 2u64 { 13.0 } else if idx < 5u64 { 7.0 } else if idx < 8u64 { 4.0 } else { 1.6 }
+        let cpix = to_pix(m, cx, cy)
+        plate.glow_px(cpix.x, cpix.y, cr * 1.68 * unit, 134.0, 6.0, 25.0, 0.22)
+
+        // 22 wandering fine hairlines for primary arteries (idx <= 7)
+        if idx <= 7u64 {
+            let p_start = path[0u64]
+            let p_end = path[path.len() - 1u64]
+            for _ in 0u64..22u64 {
+                let z = (rng.next() - 0.5) * (if idx < 5u64 { 103.0 } else { 47.0 })
+                let r1 = rng.next()
+                let r2 = rng.next()
+                let q = make_river(p_start, p_end, ck + z, cl - z * r1 * 2.0, r2 * 9.0, mut rng)
+                let q_pix = pts_to_pix(m, q.view_of())
+                let qa = 0.07 + rng.next() * 0.26
+                let qw = (0.4 + rng.next() * 0.83) * unit
+                plate.polyline_px(q_pix.view_of(), qw, 213.0, 17.0, 39.0, qa, HeartMask.none())
+                for _ in 0u64..19u64 {
+                    let pt = sample_path(q.view_of(), rng.next())
+                    let jx = pt.x + (rng.next() - 0.5) * 8.0
+                    let jy = pt.y + (rng.next() - 0.5) * 8.0
+                    let jr = rng.next() * 1.35
+                    let jp = to_pix(m, jx, jy)
+                    plate.disk_px(jp.x, jp.y, jr * unit, 255.0, 53.0, 64.0, 0.55)
+                }
+            }
+        }
+
+        // Tapering side twigs
+        let twig_count = if idx < 5u64 { 17u64 } else { 6u64 }
+        for j in 0u64..twig_count {
+            let t = rng.next() * 0.83
+            let start = sample_path(path.view_of(), t)
+            let end = sample_path(path.view_of(), t + 0.22)
+            let dx = end.x - start.x
+            let dy = end.y - start.y
+            let side = if rng.next() < 0.5 { -1.0 } else { 1.0 }
+            let spin = side * (rng.next() * 0.68 + 0.05)
+            let cs = std.f64.cos(spin)
+            let sn = std.f64.sin(spin)
+            let dest = Pt { x: start.x + dx * cs - dy * sn, y: start.y + dx * sn + dy * cs }
+            let tk = side * rng.next() * 16.0
+            let tl = -side * rng.next() * 8.0
+            let twig = make_river(start, dest, tk, tl, 1.4, mut rng)
+            let twig_pix = pts_to_pix(m, twig.view_of())
+            let tw = (rng.next() * 2.6 + 0.6) * unit
+            plate.taper_px(twig_pix.view_of(), tw, 164.0, 18.0, 41.0, 1.0)
+            let tip_r = (rng.next() * 2.0 + 0.55) * unit
+            let dp = to_pix(m, dest.x, dest.y)
+            plate.disk_px(dp.x, dp.y, tip_r, 244.0, 66.0, 83.0, 1.0)
+            if j % 3u64 == 0u64 {
+                let ph = rng.next()
+                let su = rng.next()
+                ambient.push(AmbientSpark { path: twig, phase: ph, speed_u: su })
+            }
+        }
+
+        // Layered main artery: crimson shadow, #940820 outer, #df0b2c body, #ff3b45 highlight, #ff714f hairline
+        let path_pix = pts_to_pix(m, path.view_of())
+        let shadow_radii: Vec<f64> = Vec.with_capacity<f64>(path_pix.len())
+        let pn = path_pix.len().to_f64()
+        for pi in 0u64..path_pix.len() {
+            let fi = pi.to_f64()
+            let sr = width * 1.3 * unit * (1.0 - 0.82 * fi / pn) * 0.5
+            shadow_radii.push(sr)
+        }
+        plate.polyline_shadow_px(path_pix.view_of(), shadow_radii.view_of(), 10.0 * unit, 253.0, 6.0, 41.0, 0.72, HeartMask.none())
+        plate.taper_px(path_pix.view_of(), width * 1.3 * unit, 148.0, 8.0, 32.0, 1.0)
+        plate.taper_px(path_pix.view_of(), width * unit, 223.0, 11.0, 44.0, 1.0)
+        plate.taper_px(path_pix.view_of(), width * 0.42 * unit, 255.0, 59.0, 69.0, 1.0)
+        plate.polyline_px(path_pix.view_of(), 0.48 * unit, 255.0, 113.0, 79.0, 1.0, HeartMask.none())
+
+        for _ in 0u64..10u64 {
+            let ph = rng.next()
+            let su = rng.next()
+            ambient.push(AmbientSpark { path: path.clone(), phase: ph, speed_u: su })
+        }
+    }
+
+    // Satellite hubs and individual file flecks per cluster
+    for idx in 0u64..non_root {
+        let cx = clusters[idx].x
+        let cy = clusters[idx].y
+        let cr = clusters[idx].r
+        let fc = clusters[idx].visual_count
+        let path = clusters[idx].path.clone()
+
+        let raw_num = std.f64.round(std.f64.sqrt(fc.to_f64()) * 0.58)
+        let num = clamp_f64(raw_num, 4.0, 35.0).to_u64()
+        let phase = rng.next() * TAU
+
+        let sat_p: Vec<Pt> = Vec.with_capacity<Pt>(num)
+        let sat_q: Vec<Vec<Pt>> = Vec.with_capacity<Vec<Pt>>(num)
+        let sat_r: Vec<f64> = Vec.with_capacity<f64>(num)
+        let sat_tone: Vec<f64> = Vec.with_capacity<f64>(num)
+
+        for h in 0u64..num {
+            let a = h.to_f64() * 2.399963 + phase
+            let rad = cr * (0.21 + 0.79 * std.f64.sqrt(h.to_f64() / num.to_f64())) * (0.84 + rng.next() * 0.34)
+            let sp = Pt { x: cx + rad * std.f64.cos(a), y: cy + rad * std.f64.sin(a) * 0.84 }
+            let srad = cr / std.f64.sqrt(num.to_f64()) * (rng.next() * 0.5 + 0.7)
+            let q_start = sample_path(path.view_of(), 0.77 + rng.next() * 0.22)
+            let qk = (rng.next() - 0.5) * rad * 0.71
+            let ql = (rng.next() - 0.5) * rad * 0.58
+            let q = make_river(q_start, sp, qk, ql, 1.6, mut rng)
+            let q_pix = pts_to_pix(m, q.view_of())
+            let qw = (1.3 + rng.next() * 2.3) * unit
+            plate.taper_px(q_pix.view_of(), qw, 224.0, 21.0, 46.0, 0.74)
+            plate.polyline_px(q_pix.view_of(), 0.66 * unit, 255.0, 53.0, 75.0, 0.467, HeartMask.none())
+
+            for _ in 0u64..5u64 {
+                let ang = a + (rng.next() - 0.5) * 4.0
+                let dist = srad * (rng.next() * 0.95 + 0.35)
+                let v_start = sample_path(q.view_of(), 0.69 + rng.next() * 0.28)
+                let v_end = Pt { x: sp.x + dist * std.f64.cos(ang), y: sp.y + dist * std.f64.sin(ang) }
+                let vk = rng.next() * 10.0 - 5.0
+                let vl = rng.next() * 12.0 - 6.0
+                let v = make_river(v_start, v_end, vk, vl, 1.2, mut rng)
+                let v_pix = pts_to_pix(m, v.view_of())
+                plate.polyline_px(v_pix.view_of(), 0.67 * unit, 179.0, 29.0, 50.0, 0.667, HeartMask.none())
+            }
+
+            let sp_pix = to_pix(m, sp.x, sp.y)
+            plate.glow_px(sp_pix.x, sp_pix.y, srad * 1.7 * unit, 231.0, 9.0, 34.0, 0.29)
+            let tone = rng.next()
+            let amb_ph = rng.next()
+            let amb_u = rng.next()
+            ambient.push(AmbientSpark { path: q.clone(), phase: amb_ph, speed_u: amb_u })
+            sat_p.push(sp)
+            sat_q.push(q)
+            sat_r.push(srad)
+            sat_tone.push(tone)
+        }
+
+        // Individual file dots
+        let fpts: Vec<FilePoint> = Vec.with_capacity<FilePoint>(fc)
+        for h in 0u64..fc {
+            let si = h % num
+            let sp = sat_p[si]
+            let srad = sat_r[si]
+            let tone = sat_tone[si]
+            let ang = h.to_f64() * 2.39996 + rng.next() * 0.57
+            let bdist = srad * (0.1 + std.f64.pow(rng.next(), 0.63) * 1.29)
+            let fx = sp.x + bdist * std.f64.cos(ang)
+            let fy = sp.y + bdist * std.f64.sin(ang) * 0.93
+            let ru = rng.next()
+            let size = 0.54 + ru * ru * ru * 2.34 + (if idx > 4u64 { 0.54 } else { 0.0 })
+            let bright = rng.next()
+
+            let (dr, dg, db): (f64, f64, f64) = if bright > 0.963 {
+                (255.0, 230.0, 204.0) // #ffe6cc
+            } else if bright > 0.84 {
+                (255.0, 154.0, 138.0) // #ff9a8a
+            } else if tone > 0.8 {
+                (255.0, 74.0, 81.0) // #ff4a51
+            } else if bright > 0.45 {
+                (255.0, 36.0, 59.0) // #ff243b
+            } else {
+                (191.0, 13.0, 39.0) // #bf0d27
+            }
+
+            let fp = to_pix(m, fx, fy)
+            if bright > 0.75 || size > 2.0 {
+                plate.glow_px(fp.x, fp.y, size * 4.3 * unit, 255.0, 21.0, 43.0, 0.42)
+            }
+            if size > 2.35 {
+                let spp = to_pix(m, sp.x, sp.y)
+                plate.segment_px(spp.x, spp.y, fp.x, fp.y, 0.65 * unit, 250.0, 70.0, 88.0, 0.396, false, HeartMask.none())
+            }
+            plate.disk_px(fp.x, fp.y, size * unit, dr, dg, db, 1.0)
+            if size > 2.35 {
+                let hp = to_pix(m, fx - 0.42, fy - 0.4)
+                plate.disk_px(hp.x, hp.y, size * 0.46 * unit, 255.0, 181.0, 153.0, 1.0)
+            }
+            fpts.push(FilePoint { x: fx, y: fy, branch: sat_q[si].clone() })
+        }
+        clusters[idx].file_pts = fpts
+
+        // Satellite hub glowing nodes
+        for si in 0u64..num {
+            let sp = sat_p[si]
+            let rr = rng.next() * 2.0 + 1.8
+            let spp = to_pix(m, sp.x, sp.y)
+            plate.glow_px(spp.x, spp.y, 19.0 * unit, 255.0, 33.0, 33.0, 0.85)
+            plate.disk_px(spp.x, spp.y, (rr + 0.8) * unit, 255.0, 32.0, 56.0, 1.0)
+            plate.disk_px(spp.x, spp.y, rr * 0.78 * unit, 255.0, 224.0, 207.0, 1.0)
+        }
+
+        // Cluster center bright node
+        let cpix = to_pix(m, cx, cy)
+        plate.glow_px(cpix.x, cpix.y, 27.0 * unit, 255.0, 50.0, 44.0, 0.9)
+        plate.disk_px(cpix.x, cpix.y, 5.0 * unit, 255.0, 37.0, 52.0, 1.0)
+        plate.disk_px(cpix.x, cpix.y, 3.3 * unit, 255.0, 241.0, 223.0, 1.0)
+    }
+
+    // Assign deterministic file points to every file referenced in commits
+    let avail: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(clusters.len())
+    for ci in 0u64..clusters.len() {
+        let ids: Vec<u64> = Vec.with_capacity<u64>(clusters[ci].file_pts.len())
+        for fi in 0u64..clusters[ci].file_pts.len() {
+            ids.push(fi)
+        }
+        avail.push(ids)
+    }
+    let file_points = Map.new<str, FilePoint>()
+    for ev in ds.events {
+        for f in ev.files {
+            if file_points.contains(f) { continue }
+            let dir = top_folder(f)
+            let cidx = lookup.lookup(dir) ?? non_root
+            if cidx < avail.len() && !avail[cidx].is_empty() {
+                let pick = std.f64.floor(rng.next() * avail[cidx].len().to_f64()).to_u64()
+                let safe_pick = if pick >= avail[cidx].len() { avail[cidx].len() - 1u64 } else { pick }
+                let pt_idx = avail[cidx][safe_pick]
+                // Splice preserving exact order (matches JS Array.splice)
+                let last = avail[cidx].len() - 1u64
+                let k = safe_pick
+                while k < last {
+                    avail[cidx][k] = avail[cidx][k + 1u64]
+                    k += 1u64
+                }
+                let _ = avail[cidx].pop() catch { std.NotFound {} => 0u64 }
+                let fp = clusters[cidx].file_pts[pt_idx]
+                file_points.insert(f.clone(), FilePoint { x: fp.x, y: fp.y, branch: fp.branch.clone() })
+            } else {
+                file_points.insert(f.clone(), FilePoint { x: origin.x, y: origin.y, branch: [] })
+            }
+        }
+    }
+
+    // The repository core (Heart)
+    plate.glow_px(op.x, op.y, 155.0 * unit, 246.0, 0.0, 24.0, 0.6)
+    for _ in 0u64..780u64 {
+        let ang = rng.next() * TAU
+        let ru = rng.next()
+        let rad = 48.0 + ru * ru * 66.0
+        let sz = 0.3 + rng.next() * 1.21
+        let alpha = rng.next() * 0.86
+        let gp = to_pix(m, origin.x + rad * std.f64.cos(ang), origin.y + rad * std.f64.sin(ang))
+        plate.disk_px(gp.x, gp.y, sz * unit, 255.0, 55.0, 64.0, alpha)
+    }
+
+    let radius = m.heart_r
+    plate.ruby_sphere_px(op.x, op.y, radius * unit, unit, 18.0 * unit)
+
+    for _ in 0u64..900u64 {
+        let ang = rng.next() * TAU
+        let rad = std.f64.pow(rng.next(), 0.31) * radius
+        let sz = 0.22 + rng.next() * 0.97
+        let alpha = rng.next() * 0.66
+        let gp = to_pix(m, origin.x + rad * std.f64.cos(ang), origin.y + rad * std.f64.sin(ang))
+        plate.disk_px(gp.x, gp.y, sz * unit, 255.0, 111.0, 104.0, alpha)
+    }
+
+    // Root file dots inside the ruby sphere rim
+    let root_files = if clusters.len() > 0u64 { clusters[clusters.len() - 1u64].file_count } else { 0u64 }
+    let capped_root = if root_files > 48u64 { 48u64 } else { root_files }
+    if capped_root > 0u64 {
+        for i in 0u64..capped_root {
+            let ang = TAU * i.to_f64() / capped_root.to_f64()
+            let rp = to_pix(m, origin.x + 0.81 * radius * std.f64.cos(ang), origin.y + 0.81 * radius * std.f64.sin(ang))
+            plate.disk_px(rp.x, rp.y, 1.8 * unit, 255.0, 177.0, 160.0, 1.0)
+        }
+    }
+
+    // Crisp warm-white ivory drop (#fff4e9) with crimson shadow glow (#ff3645)
+    plate.blood_drop_px(op.x, op.y, (radius / 46.0) * unit, 255.0, 244.0, 233.0, 16.0 * unit, 255.0, 54.0, 69.0)
+
+    (plate, clusters, lookup, ambient, file_points)
+}

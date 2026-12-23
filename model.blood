@@ -1,0 +1,100 @@
+/// Core data structures for Bloodline repositories, vascular layout, and UI geometry.
+namespace bloodline
+
+pub struct CommitEvent {
+    pub sha: str
+    pub author: str
+    pub time_utc: str
+    pub date_label: str
+    pub subject: str
+    pub files: Vec<str>
+}
+
+pub struct DirCount {
+    pub path: str
+    pub count: u64
+}
+
+pub struct RepoDataset {
+    pub owner: str
+    pub repo: str
+    pub branch: str
+    pub date_label: str
+    pub is_demo: bool
+    pub events: Vec<CommitEvent>
+    pub counts: Vec<DirCount>
+}
+
+pub struct FilePoint {
+    pub x: f64
+    pub y: f64
+    pub branch: Vec<Pt>
+}
+
+pub struct AmbientSpark {
+    pub path: Vec<Pt>
+    pub phase: f64
+    pub speed_u: f64
+}
+
+pub struct Cluster {
+    pub name: str
+    pub x: f64
+    pub y: f64
+    pub r: f64
+    pub k: f64
+    pub l: f64
+    pub lx: f64
+    pub ly: f64
+    pub file_count: u64
+    pub visual_count: u64
+    pub commit_count: u64
+    pub idx: u64
+    pub path: Vec<Pt>
+    pub file_pts: Vec<FilePoint>
+}
+
+@derive(Copy)
+pub struct LabelBox {
+    pub cluster_idx: u64
+    pub cx: f64
+    pub cy: f64
+    pub w: f64
+    pub h: f64
+}
+
+pub struct UiMetrics {
+    pub win_w: f64
+    pub win_h: f64
+    pub scale: f64
+    pub pix_w: i32
+    pub pix_h: i32
+    pub scene_h: f64
+    pub pad: f64
+    pub top_pad: f64
+    pub phone: bool
+    pub compact_canvas: bool
+    pub scene_scale: f64
+    pub scene_ox: f64
+    pub scene_oy: f64
+    pub origin_x: f64
+    pub origin_y: f64
+    pub heart_r: f64
+    pub title_fs: f64
+    pub repo_fs: f64
+    pub date_fs: f64
+    pub time_fs: f64
+    pub log_fs: f64
+    pub bar_fs: f64
+    pub label_fs: f64
+    pub foot_y: f64
+    pub log_y: f64
+    pub divider_y: f64
+    pub bar_cy: f64
+    pub play_btn: RectF
+    pub prev_btn: RectF
+    pub next_btn: RectF
+    pub scrub_rect: RectF
+    pub speed_btn: RectF
+    pub expand_btn: RectF
+}

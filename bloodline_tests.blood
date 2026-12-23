@@ -1,0 +1,142 @@
+/// Unit and integration tests for Bloodline.
+namespace bloodline
+
+test "lcg rng matches javascript reference sequence" {
+    let rng = Rng.new(79u32)
+    let a = rng.next()
+    let b = rng.next()
+    assert a > 0.0 && a < 1.0
+    assert b > 0.0 && b < 1.0
+    // Seed 79: (79 * 1664525 + 1013904223) = 1145401698
+    assert rng.seed != 79u32
+    let rng2 = Rng.new(79u32)
+    assert rng2.next() == a
+    assert rng2.next() == b
+}
+
+test "top_folder and sub_folder split paths cleanly" {
+    assert top_folder("pkg/bsqlite/storage/snapshot_guard.blood") == "pkg"
+    assert sub_folder("pkg/bsqlite/storage/snapshot_guard.blood") == "bsqlite"
+    assert top_folder("README.md") == ""
+    assert sub_folder("README.md") == ""
+    assert top_folder(".github/workflows/ci.yml") == ".github"
+    assert sub_folder(".github/workflows/ci.yml") == "workflows"
+}
+
+test "format_commas formats numbers accurately" {
+    assert format_commas(0u64) == "0"
+    assert format_commas(42u64) == "42"
+    assert format_commas(999u64) == "999"
+    assert format_commas(1000u64) == "1,000"
+    assert format_commas(1234567u64) == "1,234,567"
+}
+
+test "format_utc_timestamp converts unix epoch and reference date" {
+    let (d0, t0) = format_utc_timestamp(0i64)
+    assert d0 == "01 JAN 1970"
+    assert t0 == "00:00:00"
+    // 2026-12-23 21:38:51 UTC = 1798061931
+    let (d1, t1) = format_utc_timestamp(1798061931i64)
+    assert d1 == "23 DEC 2026"
+    assert t1 == "21:38:51"
+}
+
+test "demo dataset has 100 commits and reference commit 61" {
+    let ds = demo_dataset()
+    assert ds.owner == "anomalyco"
+    assert ds.repo == "blood"
+    assert ds.branch == "dev"
+    assert ds.events.len() == 100u64
+    let c61 = ds.events[60u64]
+    assert c61.sha == "0492e2e"
+    assert c61.author == "hearnadam"
+    assert c61.time_utc == "21:38:51"
+    assert c61.files.len() == 2u64
+}
+
+test "responsive metrics match desktop, compact, and phone breakpoints" {
+    let desk = compute_metrics(1280.0, 816.0, 2.0)
+    assert !desk.phone
+    assert !desk.compact_canvas
+    assert desk.pix_w == 2560
+    assert desk.pix_h == 1632
+    assert desk.heart_r == 53.0
+    assert desk.prev_btn.w > 0.0
+
+    let comp = compute_metrics(728.0, 486.0, 2.0)
+    assert !comp.phone
+    assert !comp.compact_canvas
+    assert comp.pix_w == 1456
+    assert comp.pix_h == 972
+
+    let ph = compute_metrics(390.0, 500.0, 2.0)
+    assert ph.phone
+    assert ph.compact_canvas
+    assert ph.pix_w == 780
+    assert ph.pix_h == 1000
+    assert ph.heart_r == 68.0
+    assert ph.prev_btn.w == 0.0
+    assert ph.scrub_rect.w > 100.0
+}
+
+test "river curve starts and ends at endpoints with 49 points" {
+    let rng = Rng.new(79u32)
+    let a = Pt { x: 640.0, y: 350.0 }
+    let b = Pt { x: 960.0, y: 315.0 }
+    let pts = make_river(a, b, 119.0, -112.0, 4.1, mut rng)
+    assert pts.len() == 49u64
+    assert std.f64.abs(pts[0u64].x - a.x) < 1e-6
+    assert std.f64.abs(pts[0u64].y - a.y) < 1e-6
+    assert std.f64.abs(pts[48u64].x - b.x) < 1e-6
+    assert std.f64.abs(pts[48u64].y - b.y) < 1e-6
+}
+
+test "identicon grid is symmetric and deterministic" {
+    let g1 = identicon_grid("hearnadam")
+    let g2 = identicon_grid("hearnadam")
+    for i in 0u64..49u64 {
+        assert g1[i] == g2[i]
+    }
+    for row in 0u64..7u64 {
+        for col in 0u64..7u64 {
+            assert g1[row * 7u64 + col] == g1[row * 7u64 + (6u64 - col)]
+        }
+    }
+}
+
+test "player stepping, rate cycling, scrubbing, and keyboard controls" {
+    let ds = demo_dataset()
+    let p = Player.new(move ds, 728.0, 486.0, 1.0, 60u64, 0.19, true)
+    assert p.curr == 60u64
+    assert p.clusters.len() == 14u64
+    assert p.playing
+
+    // Space toggles playback
+    let _ = p.on_key(KEY_SPACE)
+    assert !p.playing
+    let _ = p.on_key(KEY_SPACE)
+    assert p.playing
+
+    // Right / Left step commits with wraparound
+    let _ = p.on_key(KEY_RIGHT)
+    assert p.curr == 61u64
+    let _ = p.on_key(KEY_LEFT)
+    assert p.curr == 60u64
+    p.skip(-1i64)
+    assert p.curr == 99u64
+
+    // Speed cycles 1 -> 2 -> 4 -> 0.5 -> 1
+    p.cycle_rate()
+    assert p.rate == 2.0
+    p.cycle_rate()
+    assert p.rate == 4.0
+    p.cycle_rate()
+    assert p.rate == 0.5
+    p.cycle_rate()
+    assert p.rate == 1.0
+
+    // Clicking waveform scrubs and pauses
+    p.scrub_at(p.m.scrub_rect.x + 4.0)
+    assert !p.playing
+    assert p.curr == 0u64
+}

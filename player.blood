@@ -1,0 +1,291 @@
+/// Interactive Bloodline player state machine, hit-testing, scrubbing, and keyboard navigation.
+namespace bloodline
+
+pub const COMMIT_PERIOD_SEC: f64 = 3.15
+
+pub struct Player {
+    pub ds: RepoDataset
+    pub m: UiMetrics
+    pub plate: Canvas
+    pub frame: Canvas
+    pub clusters: Vec<Cluster>
+    pub lookup: Map<str, u64>
+    pub ambient: Vec<AmbientSpark>
+    pub file_points: Map<str, FilePoint>
+    pub labels: Vec<LabelBox>
+    pub t: f64
+    pub curr: u64
+    pub progress: f64
+    pub rate: f64
+    pub playing: bool
+    pub focus_cluster: Option<u64>
+    pub hover_x: f64
+    pub hover_y: f64
+    pub show_tip: bool
+    pub hover_btn: i32
+    pub scrubbing: bool
+    pub dirty: bool
+}
+
+pub fn Player.new(move ds: RepoDataset, win_w: f64, win_h: f64, scale: f64, start_commit: u64, start_progress: f64, playing: bool) -> Player {
+    let m = compute_metrics(win_w, win_h, scale)
+    let (plate, clusters, lookup, ambient, file_points) = bake_plate(ds, m)
+    let frame = Canvas.new(m.pix_w, m.pix_h)
+    let n = ds.events.len()
+    let clamped_commit = if n == 0u64 { 0u64 } else if start_commit >= n { n - 1u64 } else { start_commit }
+    Player {
+        ds,
+        m,
+        plate,
+        frame,
+        clusters,
+        lookup,
+        ambient,
+        file_points,
+        labels: [],
+        t: 0.0,
+        curr: clamped_commit,
+        progress: clamp_f64(start_progress, 0.0, 0.999),
+        rate: 1.0,
+        playing,
+        focus_cluster: .None,
+        hover_x: 0.0,
+        hover_y: 0.0,
+        show_tip: false,
+        hover_btn: 0,
+        scrubbing: false,
+        dirty: true,
+    }
+}
+
+pub fn Player.resize(mut p: Player, win_w: f64, win_h: f64, scale: f64) {
+    let next_m = compute_metrics(win_w, win_h, scale)
+    if next_m.pix_w == p.m.pix_w && next_m.pix_h == p.m.pix_h && std.f64.abs(next_m.win_w - p.m.win_w) < 0.5 && std.f64.abs(next_m.win_h - p.m.win_h) < 0.5 {
+        return
+    }
+    p.m = next_m
+    let (plate, clusters, lookup, ambient, file_points) = bake_plate(p.ds, p.m)
+    p.plate = plate
+    p.clusters = clusters
+    p.lookup = lookup
+    p.ambient = ambient
+    p.file_points = file_points
+    p.frame = Canvas.new(p.m.pix_w, p.m.pix_h)
+    p.dirty = true
+}
+
+pub fn Player.tick(mut p: Player, dt_sec: f64) {
+    if !p.playing || p.ds.events.is_empty() { return }
+    let dt = clamp_f64(dt_sec, 0.0, 0.09)
+    p.t = p.t + dt * p.rate
+    p.progress = p.progress + dt * p.rate / COMMIT_PERIOD_SEC
+    if p.progress >= 1.0 {
+        p.progress = p.progress - std.f64.floor(p.progress)
+        p.curr = (p.curr + 1u64) % p.ds.events.len()
+    }
+    p.dirty = true
+}
+
+pub fn Player.skip(mut p: Player, target: i64) {
+    let n = p.ds.events.len()
+    if n == 0u64 { return }
+    let ni = n.to_i64()
+    let idx = ((target % ni) + ni) % ni
+    p.curr = idx.to_u64()
+    p.progress = 0.02
+    p.dirty = true
+}
+
+pub fn Player.cycle_rate(mut p: Player) {
+    p.rate = if p.rate >= 3.5 { 0.5 } else { p.rate * 2.0 }
+    p.dirty = true
+}
+
+pub fn Player.hit_cluster(p: Player, x: f64, y: f64) -> Option<u64> {
+    if y > p.m.scene_h { return .None }
+    for lbl in p.labels {
+        if std.f64.abs(x - lbl.cx) < lbl.w * 0.5 + 5.0 && std.f64.abs(y - lbl.cy) < lbl.h * 0.5 + 5.0 {
+            return .Some(lbl.cluster_idx)
+        }
+    }
+    for ci in 0u64..p.clusters.len() {
+        let cl = p.clusters[ci]
+        if cl.name.is_empty() { continue }
+        let cx = p.m.scene_ox + cl.x * p.m.scene_scale
+        let cy = p.m.scene_oy + cl.y * p.m.scene_scale
+        if hypot_f64(x - cx, y - cy) < cl.r * p.m.scene_scale {
+            return .Some(ci)
+        }
+    }
+    .None
+}
+
+pub fn Player.hit_button(p: Player, x: f64, y: f64) -> i32 {
+    if p.m.play_btn.contains(x, y) { return 1 }
+    if !p.m.phone && p.m.prev_btn.contains(x, y) { return 2 }
+    if !p.m.phone && p.m.next_btn.contains(x, y) { return 3 }
+    if p.m.speed_btn.contains(x, y) { return 4 }
+    if p.m.expand_btn.contains(x, y) { return 5 }
+    0
+}
+
+pub fn Player.scrub_at(mut p: Player, x: f64) {
+    let n = p.ds.events.len()
+    if n == 0u64 { return }
+    let r = p.m.scrub_rect
+    let frac = clamp_f64((x - (r.x + 4.0)) / max_f64(1.0, r.w - 8.0), 0.0, 1.0)
+    let target = std.f64.round(frac * (if n > 1u64 { (n - 1u64).to_f64() } else { 0.0 })).to_i64()
+    p.playing = false
+    p.skip(target)
+}
+
+pub fn Player.jump_to_cluster_commit(mut p: Player, cidx: u64) {
+    let n = p.ds.events.len()
+    if n == 0u64 || cidx >= p.clusters.len() { return }
+    let name = p.clusters[cidx].name.clone()
+    for step in 1u64..=n {
+        let id = (p.curr + step) % n
+        let ev = p.ds.events[id]
+        for f in ev.files {
+            if top_folder(f) == name {
+                p.skip(id.to_i64())
+                return
+            }
+        }
+    }
+}
+
+/// Returns desired cursor kind (`CUR_DEFAULT`, `CUR_POINTER`, `CUR_EW`).
+pub fn Player.on_mouse_move(mut p: Player, x: f64, y: f64) -> i32 {
+    p.hover_x = x
+    p.hover_y = y
+    if p.scrubbing {
+        p.scrub_at(x)
+        return CUR_EW
+    }
+    let btn = p.hit_button(x, y)
+    if btn != p.hover_btn {
+        p.hover_btn = btn
+        p.dirty = true
+    }
+    if p.m.scrub_rect.contains(x, y) {
+        if p.show_tip { p.show_tip = false; p.focus_cluster = .None; p.dirty = true }
+        return CUR_EW
+    }
+    if btn != 0 {
+        if p.show_tip { p.show_tip = false; p.focus_cluster = .None; p.dirty = true }
+        return CUR_POINTER
+    }
+    let hit = p.hit_cluster(x, y)
+    let changed = match (hit, p.focus_cluster) {
+        (.Some(a), .Some(b)) => a != b
+        (.None, .None) => false
+        _ => true
+    }
+    p.focus_cluster = hit
+    let want_tip = hit.is_some()
+    if changed || want_tip != p.show_tip || want_tip {
+        p.show_tip = want_tip
+        p.dirty = true
+    }
+    if want_tip { CUR_POINTER } else { CUR_DEFAULT }
+}
+
+/// Returns true when fullscreen toggle was requested.
+pub fn Player.on_mouse_down(mut p: Player, x: f64, y: f64) -> bool {
+    if p.m.scrub_rect.contains(x, y) {
+        p.scrubbing = true
+        p.scrub_at(x)
+        return false
+    }
+    let btn = p.hit_button(x, y)
+    if btn == 1 {
+        p.playing = !p.playing
+        p.dirty = true
+        return false
+    }
+    if btn == 2 {
+        p.skip(p.curr.to_i64() - 1i64)
+        return false
+    }
+    if btn == 3 {
+        p.skip(p.curr.to_i64() + 1i64)
+        return false
+    }
+    if btn == 4 {
+        p.cycle_rate()
+        return false
+    }
+    if btn == 5 {
+        return true
+    }
+    if p.hit_cluster(x, y) is .Some(ci) {
+        p.focus_cluster = .Some(ci)
+        p.show_tip = true
+        p.jump_to_cluster_commit(ci)
+    }
+    false
+}
+
+pub fn Player.on_mouse_up(mut p: Player) {
+    p.scrubbing = false
+}
+
+pub fn Player.on_mouse_leave(mut p: Player) {
+    if p.focus_cluster.is_some() || p.show_tip || p.hover_btn != 0 {
+        p.focus_cluster = .None
+        p.show_tip = false
+        p.hover_btn = 0
+        p.dirty = true
+    }
+}
+
+/// Handles keyboard shortcuts; returns 1 for toggle fullscreen, 2 for exit fullscreen, 0 otherwise.
+pub fn Player.on_key(mut p: Player, key: i32) -> i32 {
+    if key == KEY_SPACE {
+        p.playing = !p.playing
+        p.dirty = true
+        return 0
+    }
+    if key == KEY_LEFT {
+        p.skip(p.curr.to_i64() - 1i64)
+        return 0
+    }
+    if key == KEY_RIGHT {
+        p.skip(p.curr.to_i64() + 1i64)
+        return 0
+    }
+    if key == KEY_F {
+        return 1
+    }
+    if key == KEY_ESCAPE {
+        return 2
+    }
+    0
+}
+
+pub fn Player.draw(mut p: Player) needs { Host } {
+    p.labels = render_frame(
+        mut p.frame,
+        p.plate,
+        p.ds,
+        p.m,
+        p.clusters.view_of(),
+        p.lookup,
+        p.ambient.view_of(),
+        p.file_points,
+        FrameView {
+            t: p.t,
+            curr: p.curr,
+            progress: p.progress,
+            is_playing: p.playing,
+            rate: p.rate,
+            focus_cluster: p.focus_cluster,
+            hover_x: p.hover_x,
+            hover_y: p.hover_y,
+            show_tip: p.show_tip,
+            hover_btn: p.hover_btn,
+        },
+    )
+    p.dirty = false
+}

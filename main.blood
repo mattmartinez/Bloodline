@@ -1,0 +1,224 @@
+/// Bloodline: a Git repository seen as a living circulatory system, built in Blood.
+namespace bloodline
+
+priv struct CliConfig {
+    repo_path: Option<str> = .None
+    render_path: Option<str> = .None
+    width: f64 = 1280.0
+    height: f64 = 816.0
+    scale: f64 = 0.0
+    commit_one_based: u64 = 61u64
+    progress: f64 = 0.19
+    paused: bool = false
+    demo: bool = false
+    help: bool = false
+}
+
+priv fn usage_text() -> str {
+    "Bloodline - repository circulatory visualizer in Blood\n\nUsage:\n  bloodline [REPO_PATH] [OPTIONS]\n\nOptions:\n  --demo               Show the built-in anomalyco/blood 100-commit snapshot (default when no path is given)\n  --paused             Start paused instead of playing\n  --commit N           Start at 1-based commit index N (default: 61 for demo, latest for local repo)\n  --progress P         Initial pulse progress in [0.0, 1.0) (default: 0.19)\n  --width W            Logical window or render width in points (default: 1280)\n  --height H           Logical window or render height in points (default: 816)\n  --scale R            Backing pixel scale factor (default: display scale, or 2.0 for --render)\n  --render FILE.png    Render one frame headlessly to a PNG file and exit\n  -h, --help           Show this help\n\nControls:\n  Space                Play / Pause\n  Left / Right         Previous / Next commit\n  Click directory      Jump to next commit touching that directory\n  Drag waveform        Scrub through commit history\n  F / Escape           Toggle / Exit fullscreen\n"
+}
+
+priv fn parse_cli(args: [str]) -> CliConfig {
+    let cfg = CliConfig {}
+    let commit_set = false
+    let i: u64 = 0u64
+    let n = args.len
+    while i < n {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            cfg.help = true
+        } else if a == "--demo" {
+            cfg.demo = true
+        } else if a == "--paused" {
+            cfg.paused = true
+        } else if a == "--render" && i + 1u64 < n {
+            i += 1u64
+            cfg.render_path = .Some(args[i].clone())
+        } else if a == "--width" && i + 1u64 < n {
+            i += 1u64
+            let v = std.num.parse_f64(args[i]) ?? 1280.0
+            if v >= 320.0 { cfg.width = v }
+        } else if a == "--height" && i + 1u64 < n {
+            i += 1u64
+            let v = std.num.parse_f64(args[i]) ?? 816.0
+            if v >= 360.0 { cfg.height = v }
+        } else if a == "--scale" && i + 1u64 < n {
+            i += 1u64
+            let v = std.num.parse_f64(args[i]) ?? 2.0
+            if v >= 1.0 { cfg.scale = v }
+        } else if a == "--commit" && i + 1u64 < n {
+            i += 1u64
+            let v = std.num.parse_u64(args[i]) ?? 61u64
+            if v >= 1u64 { cfg.commit_one_based = v; commit_set = true }
+        } else if a == "--progress" && i + 1u64 < n {
+            i += 1u64
+            let v = std.num.parse_f64(args[i]) ?? 0.19
+            cfg.progress = clamp_f64(v, 0.0, 0.999)
+        } else if !a.starts_with("-") && cfg.repo_path.is_none() {
+            cfg.repo_path = .Some(a.clone())
+        }
+        i += 1u64
+    }
+    if !commit_set && cfg.repo_path.is_some() && !cfg.demo {
+        // For local repositories, default to a rich mid-history commit (or latest if short)
+        cfg.commit_one_based = 0u64
+    }
+    cfg
+}
+
+priv fn find_font_pair() -> (str, str) needs { std.sys.Fs } {
+    let candidates: [(str, str); 3] = [
+        ("assets/fonts/anton.ttf", "assets/fonts/openmono-kinky-400.ttf"),
+        ("./assets/fonts/anton.ttf", "./assets/fonts/openmono-kinky-400.ttf"),
+        ("/home/bluehelix/Work/Bloodline/assets/fonts/anton.ttf", "/home/bluehelix/Work/Bloodline/assets/fonts/openmono-kinky-400.ttf"),
+    ]
+    for pair in candidates {
+        let ok0 = std.sys.Fs.exists(pair.0) ?? false
+        let ok1 = std.sys.Fs.exists(pair.1) ?? false
+        if ok0 && ok1 {
+            return (pair.0.clone(), pair.1.clone())
+        }
+    }
+    ("assets/fonts/anton.ttf", "assets/fonts/openmono-kinky-400.ttf")
+}
+
+priv fn init_fonts() -> bool needs { std.sys.Fs, Host } {
+    let (p0, p1) = find_font_pair()
+    let b0 = std.bytes.of_str(p0)
+    let b1 = std.bytes.of_str(p1)
+    Host.font_init(b0.view_of(), b1.view_of()) == 1
+}
+
+priv fn load_dataset(cfg: CliConfig) -> RepoDataset needs { std.sys.Fs, std.sys.Stdio } {
+    if cfg.demo || cfg.repo_path.is_none() {
+        return demo_dataset()
+    }
+    if cfg.repo_path is .Some(path) {
+        let loaded_opt = (try load_git_repo(path)).ok()
+        let .Some(loaded) = loaded_opt else {
+            std.sys.Stdio.eprintln("bloodline: failed to read git repo at ${path}, falling back to demo snapshot")
+            return demo_dataset()
+        }
+        if loaded.events.is_empty() {
+            std.sys.Stdio.eprintln("bloodline: no commits found in ${path}, falling back to demo snapshot")
+            return demo_dataset()
+        }
+        return loaded
+    }
+    demo_dataset()
+}
+
+priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
+    let args = std.os.args()
+    let cfg = parse_cli(args.view_of())
+    if cfg.help {
+        try {
+            std.sys.Stdio.write_out(usage_text())?
+            return 0u8
+        } catch {
+            std.sys.IoError { .. } => return 1u8
+        }
+    }
+
+    if !init_fonts() {
+        std.sys.Stdio.eprintln("bloodline: could not load Anton and OpenMono Kinky fonts from assets/fonts/")
+        return 1u8
+    }
+    defer Host.font_shutdown()
+
+    let ds = load_dataset(cfg)
+    let n = ds.events.len()
+    let start_idx: u64 = if cfg.commit_one_based == 0u64 {
+        if n > 0u64 { n - 1u64 } else { 0u64 }
+    } else if cfg.commit_one_based - 1u64 >= n {
+        if n > 0u64 { n - 1u64 } else { 0u64 }
+    } else {
+        cfg.commit_one_based - 1u64
+    }
+
+    // Headless PNG export mode (--render out.png)
+    if cfg.render_path is .Some(out_png) {
+        let sc = if cfg.scale >= 1.0 { cfg.scale } else { 2.0 }
+        let player = Player.new(move ds, cfg.width, cfg.height, sc, start_idx, cfg.progress, !cfg.paused)
+        player.draw()
+        let pb = std.bytes.of_str(out_png)
+        let ok = Host.write_png(pb.view_of(), player.frame.px.view_of(), player.frame.w, player.frame.h)
+        if ok != 1 {
+            std.sys.Stdio.eprintln("bloodline: failed to write PNG to ${out_png}")
+            return 2u8
+        }
+        return 0u8
+    }
+
+    // Interactive native desktop window mode
+    let title = "Bloodline · ${ds.owner}/${ds.repo}"
+    let tb = std.bytes.of_str(title)
+    if Host.win_open(cfg.width.to_i64().to_i32(), cfg.height.to_i64().to_i32(), tb.view_of()) != 1 {
+        std.sys.Stdio.eprintln("bloodline: failed to open SDL3 window")
+        return 2u8
+    }
+    defer Host.win_close()
+
+    let wh: Vec<i32> = [cfg.width.to_i64().to_i32(), cfg.height.to_i64().to_i32()]
+    Host.win_size(mut wh.view_of_mut())
+    let sc = if cfg.scale >= 1.0 { cfg.scale } else { Host.win_scale() }
+    let player = Player.new(move ds, wh[0u64].to_f64(), wh[1u64].to_f64(), sc, start_idx, cfg.progress, !cfg.paused)
+
+    let ev_buf: Vec<i32> = [0, 0, 0, 0]
+    let running = true
+    let last_ms = Host.now_ms()
+
+    while running {
+        while Host.win_poll(mut ev_buf.view_of_mut()) == 1 {
+            let kind = ev_buf[0u64]
+            if kind == EV_QUIT {
+                running = false
+            } else if kind == EV_RESIZE {
+                let nw = ev_buf[1u64].to_f64()
+                let nh = ev_buf[2u64].to_f64()
+                let nsc = if cfg.scale >= 1.0 { cfg.scale } else { Host.win_scale() }
+                player.resize(nw, nh, nsc)
+            } else if kind == EV_MOUSE_MOVE {
+                let cur = player.on_mouse_move(ev_buf[1u64].to_f64(), ev_buf[2u64].to_f64())
+                Host.win_set_cursor(cur)
+            } else if kind == EV_MOUSE_DOWN {
+                if player.on_mouse_down(ev_buf[1u64].to_f64(), ev_buf[2u64].to_f64()) {
+                    Host.win_toggle_fullscreen()
+                }
+            } else if kind == EV_MOUSE_UP {
+                player.on_mouse_up()
+            } else if kind == EV_MOUSE_LEAVE {
+                player.on_mouse_leave()
+                Host.win_set_cursor(CUR_DEFAULT)
+            } else if kind == EV_KEY_DOWN {
+                let act = player.on_key(ev_buf[1u64])
+                if act == 1 { Host.win_toggle_fullscreen() }
+                else if act == 2 { Host.win_exit_fullscreen() }
+            }
+        }
+        if !running { break }
+
+        let now_ms = Host.now_ms()
+        let elapsed_ms = if now_ms >= last_ms { now_ms - last_ms } else { 0u64 }
+        if elapsed_ms >= 25u64 || player.dirty {
+            if elapsed_ms > 0u64 {
+                player.tick(elapsed_ms.to_f64() / 1000.0)
+                last_ms = now_ms
+            }
+            if player.dirty {
+                player.draw()
+                let _ = Host.win_present(player.frame.px.view_of(), player.frame.w, player.frame.h)
+            }
+        } else {
+            Host.sleep_ms(4u32)
+        }
+    }
+
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Host } {
+        run_app()
+    }
+}

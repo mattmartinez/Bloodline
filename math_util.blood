@@ -1,0 +1,146 @@
+/// Deterministic PRNG, 2D point math, and formatting utilities for Bloodline.
+namespace bloodline
+
+pub const PI: f64 = std.f64.PI
+pub const TAU: f64 = std.f64.TAU
+
+@derive(Copy)
+pub struct Pt {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy)
+pub struct RectF {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+pub fn RectF.contains(r: RectF, px: f64, py: f64) -> bool {
+    px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h
+}
+
+/// Linear congruential generator matching bloodline.html bit-for-bit:
+/// seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0; return seed / 4294967296.
+@derive(Copy)
+pub struct Rng {
+    pub seed: u32
+}
+
+pub fn Rng.new(seed: u32) -> Rng {
+    Rng { seed }
+}
+
+pub fn Rng.next(mut r: Rng) -> f64 {
+    r.seed = r.seed.wrapping_mul(1664525u32).wrapping_add(1013904223u32)
+    r.seed.to_f64() / 4294967296.0
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+pub fn hypot_f64(dx: f64, dy: f64) -> f64 {
+    std.f64.sqrt(dx * dx + dy * dy)
+}
+
+pub fn sample_path(pts: [Pt], t: f64) -> Pt {
+    let n = pts.len
+    if n == 0u64 { return Pt { x: 0.0, y: 0.0 } }
+    if n == 1u64 { return pts[0u64] }
+    let q = clamp_f64(t, 0.0, 0.99999) * (n - 1u64).to_f64()
+    let i = std.f64.floor(q).to_u64()
+    let f = q - i.to_f64()
+    let a = pts[i]
+    let b = pts[i + 1u64]
+    Pt { x: a.x * (1.0 - f) + b.x * f, y: a.y * (1.0 - f) + b.y * f }
+}
+
+/// Top-level folder name for a repository-relative path ("" for root files).
+pub fn top_folder(file: str) -> str {
+    let idx = file.find("/") catch { std.NotFound {} => return "" }
+    let s: str = file[0u64..idx]
+    s.clone()
+}
+
+/// Second-level subfolder name ("" when directly under top folder).
+pub fn sub_folder(path: str) -> str {
+    let idx = path.find("/") catch { std.NotFound {} => return "" }
+    let rest: view str = path[(idx + 1u64)..path.len()]
+    let idx2 = rest.find("/") catch { std.NotFound {} => return rest.to_owned() }
+    let s: str = rest[0u64..idx2]
+    s.clone()
+}
+
+/// Formats an integer with US comma separators (e.g. 1234 -> "1,234").
+pub fn format_commas(n: u64) -> str {
+    let raw = std.text.show<u64>(n)
+    let len = raw.len()
+    if len <= 3u64 { return raw }
+    let b = std.bytes.Bytes.with_capacity(len + len / 3u64)
+    for i in 0u64..len {
+        if i > 0u64 && (len - i) % 3u64 == 0u64 {
+            b.push_byte(44u8) // ','
+        }
+        b.push_byte(raw.byte(i))
+    }
+    b.to_str() catch { std.Malformed { .. } => raw }
+}
+
+/// Formats two-digit zero-padded UTC components.
+pub fn push_two_digits(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((48u64 + (v / 10u64) % 10u64).to_u8())
+    b.push_byte((48u64 + (v % 10u64)).to_u8())
+}
+
+/// Converts a Unix timestamp (seconds) into ("DD MMM YYYY", "HH:MM:SS") UTC.
+pub fn format_utc_timestamp(ts: i64) -> (str, str) {
+    let secs_per_day: i64 = 86400i64
+    let days = if ts >= 0i64 { ts / secs_per_day } else { (ts - secs_per_day + 1i64) / secs_per_day }
+    let rem = ts - days * secs_per_day
+    let hh = (rem / 3600i64).to_u64()
+    let mm = ((rem % 3600i64) / 60i64).to_u64()
+    let ss = (rem % 60i64).to_u64()
+
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = (z - era * 146097i64).to_u64()
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe.to_i64() + era * 400i64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let year = if m <= 2u64 { y + 1i64 } else { y }
+
+    let months: [str; 12] = ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"]
+    let m_name = months[(m - 1u64) % 12u64]
+
+    let db = std.bytes.Bytes.with_capacity(16u64)
+    push_two_digits(mut db, d)
+    db.push_byte(32u8)
+    db.push_str(m_name)
+    db.push_byte(32u8)
+    db.push_i64(year)
+    let date_s = db.to_str() catch { std.Malformed { .. } => "01 JAN 1970" }
+
+    let tb = std.bytes.Bytes.with_capacity(10u64)
+    push_two_digits(mut tb, hh)
+    tb.push_byte(58u8)
+    push_two_digits(mut tb, mm)
+    tb.push_byte(58u8)
+    push_two_digits(mut tb, ss)
+    let time_s = tb.to_str() catch { std.Malformed { .. } => "00:00:00" }
+    (date_s, time_s)
+}

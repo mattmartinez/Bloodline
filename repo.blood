@@ -1,0 +1,216 @@
+/// Native local Git repository loader using Blood's first-party `git` package.
+namespace bloodline
+
+priv const MAX_REPO_COMMITS: u64 = 100u64
+priv const MAX_TREE_DEPTH: u64 = 24u64
+
+priv fn parse_remote_owner_repo(config_text: str) -> Option<(str, str)> {
+    let lines = config_text.lines()
+    let in_origin = false
+    for line in lines {
+        let t = line.trim()
+        if t.starts_with("[") {
+            in_origin = t.contains("\"origin\"")
+            continue
+        }
+        if in_origin && t.starts_with("url") {
+            let eq = t.find("=") catch { std.NotFound {} => continue }
+            let raw = t[(eq + 1u64)..t.len()].trim()
+            let clean: str = if raw.ends_with(".git") {
+                let c: str = raw[0u64..(raw.len() - 4u64)]
+                c.clone()
+            } else {
+                raw.clone()
+            }
+            // Strip scheme or git@host:
+            let tail: str = if clean.contains("://") {
+                let s = clean.find("://") catch { std.NotFound {} => 0u64 }
+                let after: view str = clean[(s + 3u64)..clean.len()]
+                let slash = after.find("/") catch { std.NotFound {} => continue }
+                let t2: str = after[(slash + 1u64)..after.len()]
+                t2.clone()
+            } else if clean.contains(":") {
+                let c = clean.find(":") catch { std.NotFound {} => continue }
+                let t2: str = clean[(c + 1u64)..clean.len()]
+                t2.clone()
+            } else {
+                continue
+            }
+            let parts = tail.split("/")
+            if parts.len() >= 2u64 {
+                let n = parts.len()
+                return .Some((parts[n - 2u64].clone(), parts[n - 1u64].clone()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn basename_of(path: str) -> str {
+    let end = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0u64..end {
+        if path.byte(i) == 47u8 { last_slash = .Some(i) }
+    }
+    let start = match last_slash {
+        .Some(pos) => pos + 1u64
+        .None => 0u64
+    }
+    let s: str = path[start..end]
+    s.clone()
+}
+
+priv fn count_tree_files(
+    mut store: git.object.Store,
+    tree_oid: git.Oid,
+    prefix: str,
+    depth: u64,
+    mut map: Map<str, u64>,
+) needs { std.sys.Fs } {
+    if depth > MAX_TREE_DEPTH { return }
+    let .Some(tree) = (try store.read_tree(tree_oid)).ok() else { return }
+    let dir_key: str = if prefix.is_empty() {
+        ""
+    } else {
+        let top = top_folder(prefix)
+        let first = if top.is_empty() { prefix.clone() } else { top }
+        let sub = sub_folder(prefix)
+        if sub.is_empty() { first } else { "${first}/${sub}" }
+    }
+    let file_hits: u64 = 0u64
+    for entry in tree.entries {
+        if entry.is_dir() {
+            let next_prefix = if prefix.is_empty() {
+                entry.name.clone()
+            } else {
+                "${prefix}/${entry.name}"
+            }
+            count_tree_files(mut store, entry.oid, next_prefix, depth + 1u64, mut map)
+        } else if entry.is_file() || entry.is_symlink() {
+            file_hits += 1u64
+        }
+    }
+    if file_hits > 0u64 {
+        let prev = map.lookup(dir_key) ?? 0u64
+        map.insert(dir_key, prev + file_hits)
+    }
+}
+
+/// Loads up to 100 latest commits and tracked directory file counts from a local Git repository.
+pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails { git.index.Error, git.Error, std.sys.IoError } {
+    let repo = git.index.resolve(start_path)?
+    let store = git.object.Store.open(repo)?
+
+    // Resolve branch name from HEAD
+    let branch = "HEAD"
+    let head_ref_opt = (try git.refs.read_ref(repo, "HEAD")).ok()
+    if head_ref_opt is .Some(head_ref) {
+        if head_ref.target is .Symbolic { target } {
+            if target.starts_with("refs/heads/") {
+                let b_slice: str = target[11u64..target.len()]
+                branch = b_slice.clone()
+            } else {
+                branch = target.clone()
+            }
+        }
+    }
+
+    // Owner / repo name from .git/config remote origin, falling back to directory name
+    let owner = "local"
+    let repo_name = basename_of(repo.root)
+    if repo_name.is_empty() { repo_name = "repo" }
+    let cfg_path = "${repo.common_dir}/config"
+    let cfg_opt = (try std.sys.Fs.read_text(cfg_path)).ok()
+    if cfg_opt is .Some(cfg_text) {
+        if parse_remote_owner_repo(cfg_text) is .Some(pair) {
+            owner = pair.0
+            repo_name = pair.1
+        }
+    }
+
+    let head_opt = git.refs.resolve_head(repo)?
+    let .Some(head_oid) = head_opt else {
+        return RepoDataset {
+            owner: owner.clone(),
+            repo: repo_name.clone(),
+            branch: branch.clone(),
+            date_label: "01 JAN 1970",
+            is_demo: false,
+            events: [],
+            counts: [],
+        }
+    }
+
+    // Walk up to 100 commits from HEAD (newest first)
+    let opts = git.rev.WalkOptions {
+        order: .CommitDate,
+        first_parent: false,
+        max_count: MAX_REPO_COMMITS,
+        max_visited: 4096u64,
+    }
+    let walk = git.rev.Walk.new(opts)
+    walk.push(head_oid)
+    let entries = walk.walk(mut store)?
+
+    // Count files in HEAD tree
+    let count_map = Map.new<str, u64>()
+    if !entries.is_empty() {
+        count_tree_files(mut store, entries[0u64].commit.tree, "", 0u64, mut count_map)
+    }
+    let counts: Vec<DirCount> = []
+    for k in count_map.keys_view() {
+        let v = count_map.lookup(k) ?? 0u64
+        counts.push(DirCount { path: k.clone(), count: v })
+    }
+
+    // Convert commits into chronological order (oldest -> newest)
+    let n = entries.len()
+    let events: Vec<CommitEvent> = Vec.with_capacity<CommitEvent>(n)
+    let latest_date = "01 JAN 1970"
+    for step in 0u64..n {
+        let idx = n - 1u64 - step
+        let ent = entries[idx]
+        let parent_tree: Option<git.Oid> = if !ent.commit.parents.is_empty() {
+            let p_oid = ent.commit.parents[0u64]
+            let p_opt = (try store.read_commit(p_oid)).ok()
+            match p_opt {
+                .Some(p_commit) if p_commit.tree != ent.commit.tree => .Some(p_commit.tree)
+                _ => .None
+            }
+        } else {
+            .None
+        }
+        let diffs_opt = (try git.diff.diff_trees(mut store, parent_tree, .Some(ent.commit.tree), git.diff.TreeDiffOptions.default())).ok()
+        let files: Vec<str> = []
+        if diffs_opt is .Some(diffs) {
+            for d in diffs {
+                files.push(d.path.clone())
+            }
+        }
+        let (date_lbl, time_lbl) = format_utc_timestamp(ent.commit.author.timestamp)
+        latest_date = date_lbl.clone()
+        let author = if ent.commit.author.name.is_empty() { "unknown" } else { ent.commit.author.name.clone() }
+        let subj = if ent.commit.summary.is_empty() { "(no message)" } else { ent.commit.summary.clone() }
+        events.push(CommitEvent {
+            sha: ent.oid.short_hex(7u64),
+            author,
+            time_utc: time_lbl,
+            date_label: date_lbl,
+            subject: subj,
+            files,
+        })
+    }
+
+    RepoDataset {
+        owner,
+        repo: repo_name,
+        branch: branch.clone(),
+        date_label: latest_date,
+        is_demo: false,
+        events,
+        counts,
+    }
+}

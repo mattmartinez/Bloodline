@@ -1,0 +1,298 @@
+/// Responsive layout metrics, organic artery curves, and cluster placement.
+namespace bloodline
+
+/// Computes responsive pixel & layout metrics matching bloodline.html's CSS rules.
+pub fn compute_metrics(win_w: f64, win_h: f64, scale: f64) -> UiMetrics {
+    let w = max_f64(win_w, 320.0)
+    let h = max_f64(win_h, 360.0)
+    let r = clamp_f64(scale, 1.0, 2.5)
+    let max_r = 2700.0 / w
+    let eff_r = min_f64(r, max_r)
+    let pix_w = std.f64.round(w * eff_r).to_i64().to_i32()
+    let pix_h = std.f64.round(h * eff_r).to_i64().to_i32()
+
+    let phone = w <= 560.0
+    let compact_canvas = w < 550.0
+    let pad = clamp_f64(0.0265 * w, 14.0, 50.0)
+    let top_pad = clamp_f64(0.026 * w, 16.0, 46.0)
+    let title_fs = clamp_f64(0.041 * w, 29.0, 85.0)
+    let repo_fs = clamp_f64(0.0123 * w, 10.5, 23.0)
+    let date_fs = if phone { 11.0 } else { clamp_f64(0.0155 * w, 12.0, 26.0) }
+    let time_fs = if phone { 10.0 } else { repo_fs }
+    let log_fs = clamp_f64(0.0126 * w, 11.5, 23.0)
+    let bar_fs = clamp_f64(0.0123 * w, 12.0, 22.0)
+    let label_fs = clamp_f64(w * 0.0127, 10.5, 26.0)
+
+    // Footer geometry matches CSS #foot, #log, #bar
+    let foot_pad_bottom = clamp_f64(0.018 * w, 14.0, 34.0)
+    let bar_pad_top = if phone { 1.0 * bar_fs } else { 1.35 * bar_fs }
+    let bar_h = 3.0 * bar_fs
+    let log_row_h = 1.36 * log_fs
+    let log_h = if phone {
+        log_row_h + 6.0 + log_fs * 1.2 + 1.15 * log_fs
+    } else {
+        log_row_h + 1.15 * log_fs
+    }
+    let foot_h = log_h + 1.0 + bar_pad_top + bar_h + foot_pad_bottom
+    let overlap = 0.007 * w
+    let scene_h = max_f64(220.0, h - foot_h + overlap)
+    let foot_y = h - foot_h
+    let log_y = foot_y
+    let divider_y = foot_y + log_h
+    let bar_top = divider_y + 1.0 + bar_pad_top
+    let bar_cy = bar_top + bar_h * 0.5
+
+    // Control bar buttons & scrub waveform rects
+    let bar_gap = if phone { 0.94 * bar_fs } else { 1.4 * bar_fs }
+    let play_d = 2.55 * bar_fs
+    let step_w = 1.55 * bar_fs
+    let step_h = 2.0 * bar_fs
+    let speed_w = 2.4 * bar_fs
+    let expand_w = 1.55 * bar_fs
+
+    let x_left = pad
+    let play_btn = RectF { x: x_left, y: bar_cy - play_d * 0.5, w: play_d, h: play_d }
+    x_left = x_left + play_d + bar_gap
+
+    let prev_btn = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let next_btn = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    if !phone {
+        prev_btn = RectF { x: x_left, y: bar_cy - step_h * 0.5, w: step_w, h: step_h }
+        x_left = x_left + step_w + bar_gap
+        next_btn = RectF { x: x_left, y: bar_cy - step_h * 0.5, w: step_w, h: step_h }
+        x_left = x_left + step_w + bar_gap
+    }
+
+    let x_right = w - pad
+    let expand_btn = RectF { x: x_right - expand_w, y: bar_cy - step_h * 0.5, w: expand_w, h: step_h }
+    x_right = x_right - expand_w - bar_gap
+    let speed_btn = RectF { x: x_right - speed_w, y: bar_cy - step_h * 0.5, w: speed_w, h: step_h }
+    x_right = x_right - speed_w - bar_gap
+
+    let scrub_w = max_f64(40.0, x_right - x_left)
+    let scrub_rect = RectF { x: x_left, y: bar_top, w: scrub_w, h: bar_h }
+
+    // Scene coordinate transform matches bloodline.html:
+    // s = Math.min(W/1280, H/(mode?800:666))
+    // ox = W/2 - 640*s; oy = H/2 - (mode?380:342)*s + (mode?14:0)
+    let ref_h = if compact_canvas { 800.0 } else { 666.0 }
+    let scene_scale = min_f64(w / 1280.0, scene_h / ref_h)
+    let scene_ox = w * 0.5 - 640.0 * scene_scale
+    let scene_oy = scene_h * 0.5 - (if compact_canvas { 380.0 } else { 342.0 }) * scene_scale + (if compact_canvas { 14.0 } else { 0.0 })
+    let origin_x = 640.0
+    let origin_y = if compact_canvas { 382.0 } else { 350.0 }
+    let heart_r = if compact_canvas { 68.0 } else { 53.0 }
+
+    UiMetrics {
+        win_w: w,
+        win_h: h,
+        scale: eff_r,
+        pix_w,
+        pix_h,
+        scene_h,
+        pad,
+        top_pad,
+        phone,
+        compact_canvas,
+        scene_scale,
+        scene_ox,
+        scene_oy,
+        origin_x,
+        origin_y,
+        heart_r,
+        title_fs,
+        repo_fs,
+        date_fs,
+        time_fs,
+        log_fs,
+        bar_fs,
+        label_fs,
+        foot_y,
+        log_y,
+        divider_y,
+        bar_cy,
+        play_btn,
+        prev_btn,
+        next_btn,
+        scrub_rect,
+        speed_btn,
+        expand_btn,
+    }
+}
+
+/// Exact organic river curve generator from bloodline.html (49 points).
+pub fn make_river(a: Pt, b: Pt, k: f64, l: f64, chaos: f64, mut rng: Rng) -> Vec<Pt> {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let raw_len = hypot_f64(dx, dy)
+    let len = if raw_len == 0.0 { 1.0 } else { raw_len }
+    let nx = -dy / len
+    let ny = dx / len
+    let ph = rng.next() * TAU
+    let ph2 = rng.next() * TAU
+    let pts: Vec<Pt> = Vec.with_capacity<Pt>(49u64)
+    for i in 0u64..49u64 {
+        let t = i.to_f64() / 48.0
+        let u = 1.0 - t
+        let wave = std.f64.sin(t * 11.0 + ph) + 0.4 * std.f64.sin(t * 21.0 + ph2) + 0.17 * std.f64.sin(t * 36.0 + ph)
+        let h = 3.0 * t * u * (k * u + l * t) + std.f64.sin(t * PI) * wave * chaos
+        pts.push(Pt { x: a.x + t * dx + nx * h, y: a.y + t * dy + ny * h })
+    }
+    pts
+}
+
+pub struct GroupTemplate {
+    pub x: f64
+    pub y: f64
+    pub r: f64
+    pub k: f64
+    pub l: f64
+    pub lx: f64
+    pub ly: f64
+    pub cx: f64
+    pub cy: f64
+    pub cr: f64
+}
+
+pub fn demo_templates() -> Vec<(str, GroupTemplate)> {
+    let out: Vec<(str, GroupTemplate)> = Vec.with_capacity< (str, GroupTemplate) >(14u64)
+    out.push(("compiler", GroupTemplate { x: 303.0, y: 270.0, r: 145.0, k: -75.0, l: 55.0, lx: 186.0, ly: 157.0, cx: 242.0, cy: 255.0, cr: 177.0 }))
+    out.push(("pkg", GroupTemplate { x: 960.0, y: 315.0, r: 156.0, k: 119.0, l: -112.0, lx: 1048.0, ly: 198.0, cx: 1000.0, cy: 341.0, cr: 177.0 }))
+    out.push(("std", GroupTemplate { x: 755.0, y: 149.0, r: 84.0, k: -65.0, l: -12.0, lx: 794.0, ly: 83.0, cx: 760.0, cy: 111.0, cr: 92.0 }))
+    out.push(("tools", GroupTemplate { x: 388.0, y: 522.0, r: 92.0, k: 30.0, l: -59.0, lx: 302.0, ly: 600.0, cx: 360.0, cy: 580.0, cr: 108.0 }))
+    out.push(("apps", GroupTemplate { x: 816.0, y: 547.0, r: 83.0, k: -38.0, l: 80.0, lx: 863.0, ly: 610.0, cx: 860.0, cy: 636.0, cr: 100.0 }))
+    out.push(("site", GroupTemplate { x: 1117.0, y: 523.0, r: 58.0, k: 22.0, l: 60.0, lx: 1145.0, ly: 578.0, cx: 1138.0, cy: 589.0, cr: 53.0 }))
+    out.push(("bench", GroupTemplate { x: 502.0, y: 134.0, r: 52.0, k: 27.0, l: -48.0, lx: 449.0, ly: 79.0, cx: 483.0, cy: 125.0, cr: 58.0 }))
+    out.push(("docs", GroupTemplate { x: 133.0, y: 457.0, r: 50.0, k: -36.0, l: -85.0, lx: 62.0, ly: 512.0, cx: 105.0, cy: 456.0, cr: 55.0 }))
+    out.push((".github", GroupTemplate { x: 598.0, y: 581.0, r: 38.0, k: 31.0, l: -46.0, lx: 573.0, ly: 632.0, cx: 617.0, cy: 670.0, cr: 42.0 }))
+    out.push(("examples", GroupTemplate { x: 1110.0, y: 394.0, r: 35.0, k: 12.0, l: -30.0, lx: 1159.0, ly: 399.0, cx: 1120.0, cy: 205.0, cr: 30.0 }))
+    out.push(("editors", GroupTemplate { x: 207.0, y: 558.0, r: 28.0, k: 94.0, l: -64.0, lx: 166.0, ly: 594.0, cx: 120.0, cy: 598.0, cr: 31.0 }))
+    out.push(("skills", GroupTemplate { x: 946.0, y: 115.0, r: 28.0, k: -52.0, l: -77.0, lx: 992.0, ly: 106.0, cx: 964.0, cy: 168.0, cr: 25.0 }))
+    out.push(("releases", GroupTemplate { x: 110.0, y: 315.0, r: 20.0, k: -30.0, l: 30.0, lx: 64.0, ly: 278.0, cx: 105.0, cy: 311.0, cr: 24.0 }))
+    out.push(("", GroupTemplate { x: 640.0, y: 350.0, r: 12.0, k: 0.0, l: 0.0, lx: 640.0, ly: 350.0, cx: 640.0, cy: 382.0, cr: 8.0 }))
+    out
+}
+
+/// Builds clusters for either the exact anomalyco/blood showcase or any local Git repository.
+/// For arbitrary repos, maps the top-13 busiest directories onto the exact organic vascular slots
+/// so the silhouette and visual balance stay true to Bloodline's art direction.
+pub fn build_clusters(ds: RepoDataset, compact_canvas: bool) -> (Vec<Cluster>, Map<str, u64>) {
+    let templates = demo_templates()
+    let dir_totals = Map.new<str, u64>()
+    let commit_hits = Map.new<str, u64>()
+
+    for dc in ds.counts {
+        let top = if dc.path.is_empty() { "" } else {
+            let f = top_folder(dc.path)
+            if f.is_empty() { dc.path.clone() } else { f }
+        }
+        let prev = dir_totals.lookup(top) ?? 0u64
+        dir_totals.insert(top, prev + dc.count)
+    }
+
+    for ev in ds.events {
+        let seen = Set.new<str>()
+        for f in ev.files {
+            let top = top_folder(f)
+            if !dir_totals.contains(top) {
+                dir_totals.insert(top.clone(), 1u64)
+            }
+            if seen.insert(top.clone()) {
+                let prev = commit_hits.lookup(top) ?? 0u64
+                commit_hits.insert(top, prev + 1u64)
+            }
+        }
+    }
+
+    let names_in_order: Vec<str> = []
+    if ds.is_demo {
+        for pair in templates {
+            names_in_order.push(pair.0.clone())
+        }
+    } else {
+        // Rank non-root directories by file count + commit activity, map onto slots 0..13
+        let ranked: Vec<(str, u64)> = []
+        for k in dir_totals.keys_view() {
+            if k.is_empty() { continue }
+            let fc = dir_totals.lookup(k) ?? 0u64
+            let cc = commit_hits.lookup(k) ?? 0u64
+            ranked.push((k.clone(), fc + cc * 2u64))
+        }
+        // Simple insertion sort descending by score
+        let rn = ranked.len()
+        let i: u64 = 1u64
+        while i < rn {
+            let j = i
+            while j > 0u64 && ranked[j].1 > ranked[j - 1u64].1 {
+                let tmp = ranked[j].clone()
+                ranked[j] = ranked[j - 1u64].clone()
+                ranked[j - 1u64] = tmp
+                j -= 1u64
+            }
+            i += 1u64
+        }
+        let take_n = if rn < 13u64 { rn } else { 13u64 }
+        for k in 0u64..take_n {
+            names_in_order.push(ranked[k].0.clone())
+        }
+        // Always put root "" last
+        names_in_order.push("")
+    }
+
+    let clusters: Vec<Cluster> = Vec.with_capacity<Cluster>(names_in_order.len())
+    let lookup = Map.new<str, u64>()
+    let total_non_root = if names_in_order.len() > 0u64 { names_in_order.len() - 1u64 } else { 0u64 }
+
+    for idx in 0u64..names_in_order.len() {
+        let name = names_in_order[idx].clone()
+        let is_root = name.is_empty()
+        let tmpl = if is_root {
+            templates[13u64].1
+        } else if idx < 13u64 {
+            templates[idx].1
+        } else {
+            templates[12u64].1
+        }
+        let cx = if compact_canvas { tmpl.cx } else { tmpl.x }
+        let cy = if compact_canvas { tmpl.cy } else { tmpl.y }
+        let cr = if compact_canvas { tmpl.cr } else { tmpl.r }
+        let fc = dir_totals.lookup(name) ?? 0u64
+        // Keep exact real file_count for tooltips, while giving small repos enough visual dots to read clearly
+        let vis_fc = if ds.is_demo || is_root {
+            fc
+        } else if idx < 2u64 {
+            if fc < 64u64 { 64u64 } else { fc }
+        } else {
+            if fc < 24u64 { 24u64 } else { fc }
+        }
+        let cc = commit_hits.lookup(name) ?? 0u64
+        lookup.insert(name.clone(), idx)
+        clusters.push(Cluster {
+            name,
+            x: cx,
+            y: cy,
+            r: cr,
+            k: tmpl.k,
+            l: tmpl.l,
+            lx: tmpl.lx,
+            ly: tmpl.ly,
+            file_count: fc,
+            visual_count: vis_fc,
+            commit_count: cc,
+            idx,
+            path: [],
+            file_pts: [],
+        })
+    }
+
+    // Map any overflow directories (beyond top 13 in large non-demo repos) into root or last cluster
+    if !ds.is_demo && total_non_root > 0u64 {
+        for k in dir_totals.keys_view() {
+            if !lookup.contains(k) {
+                lookup.insert(k.clone(), total_non_root)
+            }
+        }
+    }
+
+    (clusters, lookup)
+}

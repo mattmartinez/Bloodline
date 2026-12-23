@@ -1,0 +1,630 @@
+/// Dynamic animation pass, typography, directory pills, header, footer, identicon, and waveform rendering.
+namespace bloodline
+
+priv fn draw_text(
+    mut c: Canvas,
+    face: i32,
+    size_px: f64,
+    spacing_px: f64,
+    x: f64,
+    y: f64,
+    align: i32,
+    ymode: i32,
+    r: i32,
+    g: i32,
+    b: i32,
+    a: i32,
+    text: str,
+) needs { Host } {
+    if text.is_empty() { return }
+    let bytes = std.bytes.of_str(text)
+    Host.font_draw(mut c.px.view_of_mut(), c.w, c.h, face, size_px, spacing_px, x, y, align, ymode, r, g, b, a, bytes.view_of())
+}
+
+pub fn measure_text(face: i32, size_px: f64, spacing_px: f64, text: str) -> f64 needs { Host } {
+    if text.is_empty() { return 0.0 }
+    let bytes = std.bytes.of_str(text)
+    Host.font_measure(face, size_px, spacing_px, bytes.view_of())
+}
+
+/// Truncates `text` with "..." so its rendered pixel width fits within `max_w_px`.
+priv fn fit_text_ellipsis(face: i32, size_px: f64, text: str, max_w_px: f64) -> str needs { Host } {
+    if max_w_px <= 12.0 { return "" }
+    if measure_text(face, size_px, 0.0, text) <= max_w_px {
+        return text.clone()
+    }
+    let ell = "..."
+    let ell_w = measure_text(face, size_px, 0.0, ell)
+    let budget = max_w_px - ell_w
+    if budget <= 0.0 { return "" }
+    let lo: u64 = 0u64
+    let hi: u64 = text.len()
+    while lo < hi {
+        let mid = (lo + hi + 1u64) / 2u64
+        let cut = text.floor_char_boundary(mid)
+        let sub: str = text[0u64..cut]
+        if measure_text(face, size_px, 0.0, sub) <= budget {
+            if cut == lo { break }
+            lo = cut
+        } else {
+            if cut == 0u64 { hi = 0u64; break }
+            hi = cut - 1u64
+        }
+    }
+    let final_cut = text.floor_char_boundary(lo)
+    let prefix: str = text[0u64..final_cut]
+    "${prefix}..."
+}
+
+/// Computes the deterministic 7x7 pixel identicon mask matching bloodline.html.
+pub fn identicon_grid(author: str) -> [bool; 49] {
+    let grid: [bool; 49] = [false; 49]
+    let acc: i32 = 3
+    for i in 0u64..author.len() {
+        let ch = author.byte(i).to_i32()
+        acc = acc.wrapping_mul(32).wrapping_add(ch)
+    }
+    let rng = Rng.new(acc.to_u32())
+    for col in 1u64..=3u64 {
+        for row in 1u64..=5u64 {
+            if rng.next() < 0.55 {
+                grid[row * 7u64 + col] = true
+                grid[row * 7u64 + (6u64 - col)] = true
+            }
+        }
+    }
+    grid
+}
+
+priv fn draw_identicon(mut c: Canvas, x: f64, y: f64, size: f64, scale: f64, author: str) {
+    let px = x * scale
+    let py = y * scale
+    let ps = size * scale
+    c.round_rect_px(px, py, ps, ps, 3.0 * scale, 85.0, 16.0, 29.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    let grid = identicon_grid(author)
+    let cell = ps / 7.0
+    for row in 0u64..7u64 {
+        for col in 0u64..7u64 {
+            if grid[row * 7u64 + col] {
+                let cx = px + col.to_f64() * cell
+                let cy = py + row.to_f64() * cell
+                c.fill_rect_px(cx, cy, cell, cell, 255.0, 92.0, 106.0, 1.0)
+            }
+        }
+    }
+}
+
+priv fn draw_branch_icon(mut c: Canvas, x: f64, y: f64, size: f64, scale: f64) {
+    // SVG viewBox 0 0 16 16: circle(4,13,r=2), circle(12,3,r=2), M4 1v10, M12 5 Q12 9 8 9 T4 12
+    let u = (size * scale) / 16.0
+    let ox = x * scale
+    let oy = y * scale
+    let lw = 1.4 * u
+    c.ring_px(ox + 4.0 * u, oy + 13.0 * u, 2.0 * u, lw, 195.0, 155.0, 158.0, 1.0)
+    c.ring_px(ox + 12.0 * u, oy + 3.0 * u, 2.0 * u, lw, 195.0, 155.0, 158.0, 1.0)
+    c.segment_px(ox + 4.0 * u, oy + 1.0 * u, ox + 4.0 * u, oy + 11.0 * u, lw, 195.0, 155.0, 158.0, 1.0, false, HeartMask.none())
+    let curve: Vec<Pt> = [
+        Pt { x: ox + 12.0 * u, y: oy + 5.0 * u },
+        Pt { x: ox + 11.4 * u, y: oy + 7.6 * u },
+        Pt { x: ox + 9.5 * u, y: oy + 8.8 * u },
+        Pt { x: ox + 6.5 * u, y: oy + 9.2 * u },
+        Pt { x: ox + 4.6 * u, y: oy + 10.2 * u },
+        Pt { x: ox + 4.0 * u, y: oy + 11.2 * u },
+    ]
+    c.polyline_px(curve.view_of(), lw, 195.0, 155.0, 158.0, 1.0, HeartMask.none())
+}
+
+priv fn draw_ecg_trace(mut c: Canvas, x: f64, y: f64, w: f64, h: f64, scale: f64) {
+    // M0 12 H13 L16 9 19 12 H23 L26 2 30 21 34 8 36 12 H43 L47 10 50 12 H60 (viewBox 60x23)
+    let sx = (w * scale) / 60.0
+    let sy = (h * scale) / 23.0
+    let ox = x * scale
+    let oy = y * scale
+    let pts: Vec<Pt> = [
+        Pt { x: ox + 0.0 * sx, y: oy + 12.0 * sy },
+        Pt { x: ox + 13.0 * sx, y: oy + 12.0 * sy },
+        Pt { x: ox + 16.0 * sx, y: oy + 9.0 * sy },
+        Pt { x: ox + 19.0 * sx, y: oy + 12.0 * sy },
+        Pt { x: ox + 23.0 * sx, y: oy + 12.0 * sy },
+        Pt { x: ox + 26.0 * sx, y: oy + 2.0 * sy },
+        Pt { x: ox + 30.0 * sx, y: oy + 21.0 * sy },
+        Pt { x: ox + 34.0 * sx, y: oy + 8.0 * sy },
+        Pt { x: ox + 36.0 * sx, y: oy + 12.0 * sy },
+        Pt { x: ox + 43.0 * sx, y: oy + 12.0 * sy },
+        Pt { x: ox + 47.0 * sx, y: oy + 10.0 * sy },
+        Pt { x: ox + 50.0 * sx, y: oy + 12.0 * sy },
+        Pt { x: ox + 60.0 * sx, y: oy + 12.0 * sy },
+    ]
+    c.polyline_px(pts.view_of(), 1.5 * scale, 255.0, 36.0, 66.0, 1.0, HeartMask.none())
+}
+
+priv fn draw_play_button(mut c: Canvas, rect: RectF, scale: f64, is_playing: bool, hovered: bool) {
+    let cx = (rect.x + rect.w * 0.5) * scale
+    let cy = (rect.y + rect.h * 0.5) * scale
+    let rad = (rect.w * 0.5) * scale
+    let br = if hovered { 255.0 } else { 243.0 }
+    let bg = if hovered { 60.0 } else { 34.0 }
+    let bb = if hovered { 88.0 } else { 65.0 }
+    c.disk_px(cx, cy, rad, br, bg, bb, 1.0)
+
+    // Icon box is 1.25em inside 2.55em circle (viewBox 0 0 18 18)
+    let icon_sz = (rect.w * (1.25 / 2.55)) * scale
+    let ox = cx - icon_sz * 0.5
+    let oy = cy - icon_sz * 0.5
+    let u = icon_sz / 18.0
+    if is_playing {
+        // Pause bars: M4 2 h3.7 v14 H4 z, M10.3 2 h3.7 v14 h-3.7 z
+        c.fill_rect_px(ox + 4.0 * u, oy + 2.0 * u, 3.7 * u, 14.0 * u, 20.0, 5.0, 8.0, 1.0)
+        c.fill_rect_px(ox + 10.3 * u, oy + 2.0 * u, 3.7 * u, 14.0 * u, 20.0, 5.0, 8.0, 1.0)
+    } else {
+        // Play triangle: M4 2 v14 l12 -7 Z
+        let a = Pt { x: ox + 4.0 * u, y: oy + 2.0 * u }
+        let b = Pt { x: ox + 4.0 * u, y: oy + 16.0 * u }
+        let p = Pt { x: ox + 16.0 * u, y: oy + 9.0 * u }
+        c.triangle_px(a, b, p, 20.0, 5.0, 8.0, 1.0)
+    }
+}
+
+priv fn draw_step_button(mut c: Canvas, rect: RectF, scale: f64, is_next: bool, hovered: bool) {
+    let cx = (rect.x + rect.w * 0.5) * scale
+    let cy = (rect.y + rect.h * 0.5) * scale
+    let icon_sz = (rect.w * (1.4 / 1.55)) * scale
+    let ox = cx - icon_sz * 0.5
+    let oy = cy - icon_sz * 0.5
+    let u = icon_sz / 20.0
+    let cr = if hovered { 243.0 } else { 255.0 }
+    let cg = if hovered { 34.0 } else { 246.0 }
+    let cb = if hovered { 65.0 } else { 239.0 }
+    if !is_next {
+        // Prev: M3 3 h2 v14 H3 z, M6 10 l10 -7 v14 Z
+        c.fill_rect_px(ox + 3.0 * u, oy + 3.0 * u, 2.0 * u, 14.0 * u, cr, cg, cb, 1.0)
+        c.triangle_px(
+            Pt { x: ox + 6.0 * u, y: oy + 10.0 * u },
+            Pt { x: ox + 16.0 * u, y: oy + 3.0 * u },
+            Pt { x: ox + 16.0 * u, y: oy + 17.0 * u },
+            cr, cg, cb, 1.0,
+        )
+    } else {
+        // Next: M15 3 h2 v14 h-2 z, M14 10 L4 3 v14 Z
+        c.fill_rect_px(ox + 15.0 * u, oy + 3.0 * u, 2.0 * u, 14.0 * u, cr, cg, cb, 1.0)
+        c.triangle_px(
+            Pt { x: ox + 14.0 * u, y: oy + 10.0 * u },
+            Pt { x: ox + 4.0 * u, y: oy + 3.0 * u },
+            Pt { x: ox + 4.0 * u, y: oy + 17.0 * u },
+            cr, cg, cb, 1.0,
+        )
+    }
+}
+
+priv fn draw_expand_button(mut c: Canvas, rect: RectF, scale: f64, hovered: bool) {
+    let cx = (rect.x + rect.w * 0.5) * scale
+    let cy = (rect.y + rect.h * 0.5) * scale
+    let icon_sz = (rect.w * (1.4 / 1.55)) * scale
+    let ox = cx - icon_sz * 0.5
+    let oy = cy - icon_sz * 0.5
+    let u = icon_sz / 24.0
+    let lw = 1.8 * u
+    let cr = if hovered { 243.0 } else { 255.0 }
+    let cg = if hovered { 34.0 } else { 246.0 }
+    let cb = if hovered { 65.0 } else { 239.0 }
+    // Four corner brackets: (3,9)-(3,3)-(9,3), (15,3)-(21,3)-(21,9), (21,15)-(21,21)-(15,21), (9,21)-(3,21)-(3,15)
+    let c1: Vec<Pt> = [Pt { x: ox + 3.0 * u, y: oy + 9.0 * u }, Pt { x: ox + 3.0 * u, y: oy + 3.0 * u }, Pt { x: ox + 9.0 * u, y: oy + 3.0 * u }]
+    let c2: Vec<Pt> = [Pt { x: ox + 15.0 * u, y: oy + 3.0 * u }, Pt { x: ox + 21.0 * u, y: oy + 3.0 * u }, Pt { x: ox + 21.0 * u, y: oy + 9.0 * u }]
+    let c3: Vec<Pt> = [Pt { x: ox + 21.0 * u, y: oy + 15.0 * u }, Pt { x: ox + 21.0 * u, y: oy + 21.0 * u }, Pt { x: ox + 15.0 * u, y: oy + 21.0 * u }]
+    let c4: Vec<Pt> = [Pt { x: ox + 9.0 * u, y: oy + 21.0 * u }, Pt { x: ox + 3.0 * u, y: oy + 21.0 * u }, Pt { x: ox + 3.0 * u, y: oy + 15.0 * u }]
+    c.polyline_px(c1.view_of(), lw, cr, cg, cb, 1.0, HeartMask.none())
+    c.polyline_px(c2.view_of(), lw, cr, cg, cb, 1.0, HeartMask.none())
+    c.polyline_px(c3.view_of(), lw, cr, cg, cb, 1.0, HeartMask.none())
+    c.polyline_px(c4.view_of(), lw, cr, cg, cb, 1.0, HeartMask.none())
+}
+
+priv fn draw_waveform(mut c: Canvas, ds: RepoDataset, rect: RectF, scale: f64, curr: u64, progress: f64) {
+    let n = ds.events.len()
+    if n == 0u64 { return }
+    let x0 = rect.x * scale
+    let y0 = rect.y * scale
+    let w = rect.w * scale
+    let h = rect.h * scale
+    let pad = 4.0 * scale
+    let denom = if n > 1u64 { (n - 1u64).to_f64() } else { 1.0 }
+    let step = (w - 2.0 * pad) / denom
+    let seek_idx = min_f64(denom, curr.to_f64() + progress)
+    let seek_x = x0 + pad + step * seek_idx
+
+    for i in 0u64..n {
+        let bx = x0 + pad + i.to_f64() * step
+        let fc = ds.events[i].files.len().to_f64()
+        let raw_h = 0.1 + std.f64.log2(fc + 1.0) * 0.135 + (std.f64.sin(i.to_f64() * 133.0) + 1.0) * 0.084
+        let bh = min_f64(0.96, raw_h) * h
+        let bw = clamp_f64(step * 0.52, 1.0 * scale, 5.5 * scale)
+        if i <= curr {
+            c.fill_rect_px(bx - bw * 0.5, y0 + (h - bh) * 0.5, bw, bh, 233.0, 38.0, 66.0, 1.0)
+        } else {
+            c.fill_rect_px(bx - bw * 0.5, y0 + (h - bh) * 0.5, bw, bh, 86.0, 33.0, 44.0, 1.0)
+        }
+    }
+
+    // Horizontal red midline to playhead + ivory vertical playhead + ivory center dot
+    let cy = y0 + h * 0.5
+    c.segment_px(x0, cy, seek_x, cy, 1.0 * scale, 253.0, 36.0, 66.0, 1.0, false, HeartMask.none())
+    c.segment_px(seek_x, y0 + 1.0 * scale, seek_x, y0 + h - 1.0 * scale, 1.5 * scale, 255.0, 241.0, 231.0, 1.0, false, HeartMask.none())
+    c.disk_px(seek_x, cy, 3.25 * scale, 255.0, 244.0, 231.0, 1.0)
+}
+
+pub struct FrameView {
+    pub t: f64
+    pub curr: u64
+    pub progress: f64
+    pub is_playing: bool
+    pub rate: f64
+    pub focus_cluster: Option<u64>
+    pub hover_x: f64
+    pub hover_y: f64
+    pub show_tip: bool
+    pub hover_btn: i32
+}
+
+/// Renders one complete animated frame (circulatory pulse, particles, labels, header, footer, tooltip).
+/// Returns updated LabelBox positions for interactive hit testing.
+pub fn render_frame(
+    mut frame: Canvas,
+    plate: Canvas,
+    ds: RepoDataset,
+    m: UiMetrics,
+    clusters: [Cluster],
+    lookup: Map<str, u64>,
+    ambient: [AmbientSpark],
+    file_points: Map<str, FilePoint>,
+    fv: FrameView,
+) -> Vec<LabelBox> needs { Host } {
+    let t = fv.t
+    let curr = fv.curr
+    let progress = fv.progress
+    let is_playing = fv.is_playing
+    let rate = fv.rate
+    let focus_cluster = fv.focus_cluster
+    let hover_x = fv.hover_x
+    let hover_y = fv.hover_y
+    let show_tip = fv.show_tip
+    let hover_btn = fv.hover_btn
+    frame.copy_from(plate)
+    let unit = m.scene_scale * m.scale
+    let op = to_pix(m, m.origin_x, m.origin_y)
+    let heart_r_px = m.heart_r * unit
+    let heart_r2_px = heart_r_px * heart_r_px
+    let hmask = HeartMask { active: true, x: op.x, y: op.y, r2: heart_r2_px }
+
+    // 1. Expanding heartbeat ring leaving the heart every 1.65s
+    let heart_phase = (t - std.f64.floor(t / 1.65) * 1.65) / 1.65
+    let inv_hp = 1.0 - heart_phase
+    let ring_alpha = 0.8 * inv_hp * inv_hp * inv_hp
+    let ring_r = ((if m.compact_canvas { 69.0 } else { 54.0 }) + heart_phase * 52.0) * unit
+    frame.ring_px(op.x, op.y, ring_r, 1.35 * unit, 251.0, 42.0, 55.0, ring_alpha)
+
+    // 2. Continuously drifting ambient sparks along vessels (clipped outside heart)
+    for sp in ambient {
+        let raw_z = t * (0.12 + sp.speed_u * 0.28) + sp.phase
+        let z = raw_z - std.f64.floor(raw_z)
+        let pt = sample_path(sp.path.view_of(), z)
+        if hypot_f64(pt.x - m.origin_x, pt.y - m.origin_y) < m.heart_r { continue }
+        let pp = to_pix(m, pt.x, pt.y)
+        let rad = (1.15 + sp.speed_u * 0.88) * unit
+        let alpha = 0.4 + 0.55 * std.f64.sin(z * 3.14)
+        frame.disk_px(pp.x, pp.y, rad, 255.0, 182.0, 146.0, alpha)
+    }
+
+    // 3. Active commit arteries, comet pulse, and glowing affected files
+    let lit_indices = Set.new<u64>()
+    if curr < ds.events.len() {
+        let ev = ds.events[curr]
+        for f in ev.files {
+            let dir = top_folder(f)
+            if lookup.lookup(dir) is .Some(cidx) {
+                let _ = lit_indices.insert(cidx)
+            }
+        }
+
+        for cidx in lit_indices.items_view() {
+            if cidx >= clusters.len { continue }
+            let cl = clusters[cidx]
+            if cl.path.is_empty() { continue }
+            let k = clamp_f64(progress * 1.8, 0.0, 1.0)
+            let path_pix = pts_to_pix(m, cl.path.view_of())
+
+            // Glowing crimson highlight along active artery (masked outside heart)
+            let shadow_r: Vec<f64> = Vec.with_capacity<f64>(path_pix.len())
+            for _ in 0u64..path_pix.len() { shadow_r.push(1.5 * unit) }
+            frame.polyline_shadow_px(path_pix.view_of(), shadow_r.view_of(), 15.0 * unit, 255.0, 25.0, 49.0, 0.78, hmask)
+            frame.polyline_px(path_pix.view_of(), 3.0 * unit, 255.0, 59.0, 73.0, 0.702, hmask)
+
+            // Outward traveling comet pulse during first half of commit duration
+            if k < 1.0 {
+                let tail: Vec<Pt> = Vec.with_capacity<Pt>(19u64)
+                for i in 0u64..19u64 {
+                    let fi = i.to_f64()
+                    let qt = clamp_f64(k - 0.003 * fi * fi, 0.0, 1.0)
+                    let tp = sample_path(cl.path.view_of(), qt)
+                    tail.push(to_pix(m, tp.x, tp.y))
+                }
+                let head = tail[0u64]
+                frame.polyline_px(tail.view_of(), 2.0 * unit, 255.0, 154.0, 126.0, 1.0, hmask)
+                let hdx = head.x - op.x
+                let hdy = head.y - op.y
+                if hdx * hdx + hdy * hdy >= heart_r2_px {
+                    frame.glow_px(head.x, head.y, 36.0 * unit, 255.0, 87.0, 45.0, 1.0)
+                    frame.disk_px(head.x, head.y, 4.0 * unit, 255.0, 237.0, 211.0, 1.0)
+                }
+            }
+
+            // Pulsing destination cluster hub
+            let cp = to_pix(m, cl.x, cl.y)
+            frame.glow_px(cp.x, cp.y, 67.0 * unit, 244.0, 25.0, 37.0, 0.5 + 0.22 * std.f64.cos(t * 4.0))
+            frame.disk_px(cp.x, cp.y, 5.0 * unit, 255.0, 246.0, 237.0, 1.0)
+        }
+
+        // Active touched files (up to 32)
+        let fmax = if ev.files.len() < 32u64 { ev.files.len() } else { 32u64 }
+        let amp = std.f64.sin(PI * (progress * 0.75 + 0.15))
+        for fi in 0u64..fmax {
+            let fname = ev.files[fi]
+            if file_points.get_view(fname) is .Some(fp) {
+                if fp.branch.is_empty() { continue }
+                let dir = top_folder(fname)
+                let cidx = lookup.lookup(dir) ?? 0u64
+                if cidx >= clusters.len { continue }
+                let cl = clusters[cidx]
+
+                let trace: Vec<Pt> = []
+                trace.push(to_pix(m, cl.x, cl.y))
+                let start_i: u64 = if fp.branch.len() > 22u64 { 22u64 } else { 0u64 }
+                for bi in start_i..fp.branch.len() {
+                    trace.push(to_pix(m, fp.branch[bi].x, fp.branch[bi].y))
+                }
+                let fpix = to_pix(m, fp.x, fp.y)
+                trace.push(fpix)
+
+                frame.polyline_px(trace.view_of(), 1.6 * unit, 255.0, 124.0, 103.0, 0.73 * amp, HeartMask.none())
+                frame.glow_px(fpix.x, fpix.y, 35.0 * unit, 255.0, 50.0, 25.0, 0.95 * amp)
+                frame.disk_px(fpix.x, fpix.y, 4.5 * unit, 255.0, 247.0, 213.0, 1.0)
+                frame.ring_px(fpix.x, fpix.y, (9.0 + 12.0 * progress) * unit, 1.35 * unit, 255.0, 171.0, 145.0, 1.0)
+            }
+        }
+    }
+
+    // 4. Directory pill labels with thin leader lines
+    let labels: Vec<LabelBox> = []
+    let max_labels: u64 = if m.compact_canvas { 6u64 } else if m.win_w < 900.0 { 8u64 } else { 10u64 }
+    let phone_pos: [(f64, f64); 6] = [
+        (0.14, 0.305),
+        (0.841, 0.36),
+        (0.65, 0.222),
+        (0.235, 0.831),
+        (0.65, 0.89),
+        (0.90, 0.798),
+    ]
+    let em = m.label_fs
+    let em_px = em * m.scale
+    for ci in 0u64..clusters.len {
+        let cl = clusters[ci]
+        if cl.name.is_empty() || cl.idx >= max_labels { continue }
+        let is_focus = match focus_cluster {
+            .Some(fc) => fc == ci
+            .None => false
+        }
+        let lit_up = lit_indices.contains(ci) || is_focus
+        let lx = if m.compact_canvas && cl.idx < 6u64 {
+            m.win_w * phone_pos[cl.idx].0
+        } else {
+            cl.lx * m.scene_scale + m.scene_ox
+        }
+        let ly = if m.compact_canvas && cl.idx < 6u64 {
+            m.scene_h * phone_pos[cl.idx].1
+        } else {
+            cl.ly * m.scene_scale + m.scene_oy
+        }
+
+        let tw_px = measure_text(FACE_MONO, em_px, 0.0, cl.name)
+        let pw = tw_px / m.scale + 1.73 * em
+        let ph = em * 1.73
+        let clamped_x = clamp_f64(lx, pw * 0.5 + 6.0, m.win_w - pw * 0.5 - 6.0)
+
+        let ax = cl.x * m.scene_scale + m.scene_ox
+        let ay = cl.y * m.scene_scale + m.scene_oy
+        let s0x = (ax + (clamped_x - ax) * 0.42) * m.scale
+        let s0y = (ay + (ly - ay) * 0.42) * m.scale
+        let s1x = clamped_x * m.scale
+        let s1y = ly * m.scale
+        if lit_up {
+            frame.segment_px(s0x, s0y, s1x, s1y, 0.83 * m.scale, 252.0, 82.0, 105.0, 0.667, false, HeartMask.none())
+            frame.round_rect_px(
+                (clamped_x - pw * 0.5) * m.scale,
+                (ly - ph * 0.5) * m.scale,
+                pw * m.scale,
+                ph * m.scale,
+                2.6 * m.scale,
+                232.0, 30.0, 58.0, 1.0,
+                0.8 * m.scale,
+                255.0, 82.0, 98.0, 1.0,
+            )
+            draw_text(mut frame, FACE_MONO, em_px, 0.0, (clamped_x - pw * 0.5 + 0.49 * em) * m.scale, (ly + 0.04 * em) * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 240, 235, 255, "/")
+        } else {
+            frame.segment_px(s0x, s0y, s1x, s1y, 0.83 * m.scale, 205.0, 131.0, 134.0, 0.467, false, HeartMask.none())
+            frame.round_rect_px(
+                (clamped_x - pw * 0.5) * m.scale,
+                (ly - ph * 0.5) * m.scale,
+                pw * m.scale,
+                ph * m.scale,
+                2.6 * m.scale,
+                23.0, 11.0, 14.0, 0.922,
+                0.8 * m.scale,
+                88.0, 32.0, 42.0, 1.0,
+            )
+            draw_text(mut frame, FACE_MONO, em_px, 0.0, (clamped_x - pw * 0.5 + 0.49 * em) * m.scale, (ly + 0.04 * em) * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 82, 96, 255, "/")
+        }
+        draw_text(mut frame, FACE_MONO, em_px, 0.0, (clamped_x - pw * 0.5 + 1.13 * em) * m.scale, (ly + 0.04 * em) * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 239, 234, 255, cl.name)
+        labels.push(LabelBox { cluster_idx: ci, cx: clamped_x, cy: ly, w: pw, h: ph })
+    }
+
+    // 5. Top-left identity: red drop + Anton BLOODLINE wordmark + owner / repo + branch
+    let drop_h = 0.95 * m.title_fs
+    let drop_w = 0.69 * m.title_fs
+    let title_cy = m.top_pad + m.title_fs * 0.5
+    let drop_sc = (drop_h * m.scale) / 51.0
+    frame.blood_drop_px((m.pad + drop_w * 0.5) * m.scale, title_cy * m.scale, drop_sc, 243.0, 34.0, 65.0, 0.0, 0.0, 0.0, 0.0)
+
+    let word_x = (m.pad + drop_w + 0.19 * m.title_fs) * m.scale
+    draw_text(mut frame, FACE_TITLE, m.title_fs * m.scale, 0.005 * m.title_fs * m.scale, word_x, title_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 243, 34, 65, 255, "BLOODLINE")
+
+    let repo_y = m.top_pad + m.title_fs * 1.12 + (if m.phone { 0.7 } else { 1.0 }) * m.repo_fs
+    let repo_px = m.repo_fs * m.scale
+    let rx = m.pad * m.scale
+    let ry = repo_y * m.scale
+    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 255, 246, 239, 255, ds.owner)
+    rx = rx + measure_text(FACE_MONO, repo_px, 0.0, ds.owner) + 0.58 * repo_px
+    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 136, 99, 105, 255, "/")
+    rx = rx + measure_text(FACE_MONO, repo_px, 0.0, "/") + 0.58 * repo_px
+    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 255, 246, 239, 255, ds.repo)
+    if !m.phone {
+        rx = rx + measure_text(FACE_MONO, repo_px, 0.0, ds.repo) + 0.98 * repo_px
+        let br_fs = 0.87 * m.repo_fs
+        let icon_sz = 1.1 * br_fs
+        draw_branch_icon(mut frame, rx / m.scale, repo_y - icon_sz * 0.5, icon_sz, m.scale)
+        rx = rx + (icon_sz + 0.3 * br_fs) * m.scale
+        draw_text(mut frame, FACE_MONO, br_fs * m.scale, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 195, 155, 158, 255, ds.branch)
+    }
+
+    // 6. Top-right date, ECG trace, and UTC clock
+    let cur_date = if curr < ds.events.len() { ds.events[curr].date_label.clone() } else { ds.date_label.clone() }
+    let cur_time = if curr < ds.events.len() { ds.events[curr].time_utc.clone() } else { "00:00:00" }
+    let right_x = (m.win_w - m.pad) * m.scale
+    let date_px = m.date_fs * m.scale
+    let date_cy = m.top_pad + m.date_fs * 0.55
+    draw_text(mut frame, FACE_MONO, date_px, 0.04 * date_px, right_x, date_cy * m.scale, ALIGN_RIGHT, YMODE_MIDDLE, 255, 244, 234, 255, cur_date)
+
+    let time_px = m.time_fs * m.scale
+    let time_cy = date_cy + m.date_fs * 0.72 + 0.32 * m.time_fs + m.time_fs * 0.5
+    let ty = time_cy * m.scale
+    let tx = right_x
+    draw_text(mut frame, FACE_MONO, time_px, 0.0, tx, ty, ALIGN_RIGHT, YMODE_MIDDLE, 204, 171, 175, 255, "UTC")
+    tx = tx - measure_text(FACE_MONO, time_px, 0.0, "UTC") - 0.58 * time_px
+    draw_text(mut frame, FACE_MONO, time_px, 0.0, tx, ty, ALIGN_RIGHT, YMODE_MIDDLE, 243, 34, 65, 255, cur_time)
+    if !m.phone {
+        tx = tx - measure_text(FACE_MONO, time_px, 0.0, cur_time) - 0.58 * time_px
+        let ecg_w = 3.8 * m.time_fs
+        let ecg_h = 1.5 * m.time_fs
+        draw_ecg_trace(mut frame, tx / m.scale - ecg_w, time_cy - ecg_h * 0.5, ecg_w, ecg_h, m.scale)
+    }
+
+    // 7. Footer dark fade background (#0c0809 -> #090607 -> transparent)
+    let fade_top = max_f64(0.0, (m.foot_y - 16.0) * m.scale).to_i64().to_i32()
+    let fade_solid = min_f64((frame.h - 1).to_f64(), (m.foot_y + 6.0) * m.scale).to_i64().to_i32()
+    let y = fade_top
+    while y < frame.h {
+        let frac = clamp_f64((y - fade_solid).to_f64() / max_f64(1.0, (frame.h - fade_solid).to_f64()), 0.0, 1.0)
+        if y < fade_solid && fade_solid > fade_top {
+            let alpha = (y - fade_top).to_f64() / (fade_solid - fade_top).to_f64()
+            let x = 0
+            while x < frame.w {
+                frame.blend_px(x, y, 9.0, 6.0, 7.0, alpha)
+                x += 1
+            }
+        } else {
+            let br = (9.0 + 3.0 * frac + 0.5).to_u8()
+            let bg = (6.0 + 2.0 * frac + 0.5).to_u8()
+            let bb = (7.0 + 2.0 * frac + 0.5).to_u8()
+            let row_base = y.to_u64() * frame.w.to_u64() * 4u64
+            let x = 0
+            while x < frame.w {
+                let o = row_base + x.to_u64() * 4u64
+                frame.px[o] = br
+                frame.px[o + 1u64] = bg
+                frame.px[o + 2u64] = bb
+                frame.px[o + 3u64] = 255u8
+                x += 1
+            }
+        }
+        y += 1
+    }
+
+    // 8. Footer commit log row (identicon, author, short sha, subject, commit count)
+    if curr < ds.events.len() {
+        let ev = ds.events[curr]
+        let log_px = m.log_fs * m.scale
+        let id_sz = 1.36 * m.log_fs
+        let row1_cy = m.log_y + id_sz * 0.5
+        let lx = m.pad
+        draw_identicon(mut frame, lx, m.log_y, id_sz, m.scale, ev.author)
+        lx = lx + id_sz + 0.55 * m.log_fs
+
+        let author_x = lx * m.scale
+        draw_text(mut frame, FACE_MONO, log_px, 0.0, author_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 243, 235, 255, ev.author)
+        let sha_x = author_x + measure_text(FACE_MONO, log_px, 0.0, ev.author) + 0.83 * log_px
+        draw_text(mut frame, FACE_MONO, log_px, 0.0, sha_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 81, 99, 255, ev.sha)
+
+        if m.phone {
+            let row2_cy = m.log_y + id_sz + 6.0 + m.log_fs * 0.55
+            let max_sub_px = (m.win_w - 2.0 * m.pad) * m.scale
+            let shown_sub = fit_text_ellipsis(FACE_MONO, log_px, ev.subject, max_sub_px)
+            draw_text(mut frame, FACE_MONO, log_px, 0.0, m.pad * m.scale, row2_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 184, 162, 164, 255, shown_sub)
+        } else {
+            let count_text = "${curr + 1u64} / ${ds.events.len()} commits"
+            let count_px = 0.85 * log_px
+            let count_sp = 0.025 * count_px
+            let count_w = measure_text(FACE_MONO, count_px, count_sp, count_text)
+            draw_text(mut frame, FACE_MONO, count_px, count_sp, right_x, row1_cy * m.scale, ALIGN_RIGHT, YMODE_MIDDLE, 194, 164, 167, 255, count_text)
+
+            let sub_x = sha_x + measure_text(FACE_MONO, log_px, 0.0, ev.sha) + 0.83 * log_px
+            let max_sub_px = (right_x - count_w - 0.83 * log_px) - sub_x
+            let shown_sub = fit_text_ellipsis(FACE_MONO, log_px, ev.subject, max_sub_px)
+            draw_text(mut frame, FACE_MONO, log_px, 0.0, sub_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 184, 162, 164, 255, shown_sub)
+        }
+    }
+
+    // 9. Hairline divider (#46252a)
+    frame.fill_rect_px(m.pad * m.scale, m.divider_y * m.scale, (m.win_w - 2.0 * m.pad) * m.scale, max_f64(1.0, 1.0 * m.scale), 70.0, 37.0, 42.0, 1.0)
+
+    // 10. Control bar: Play/Pause, Prev/Next, Heartbeat Waveform, Speed, Expand
+    draw_play_button(mut frame, m.play_btn, m.scale, is_playing, hover_btn == 1)
+    if !m.phone {
+        draw_step_button(mut frame, m.prev_btn, m.scale, false, hover_btn == 2)
+        draw_step_button(mut frame, m.next_btn, m.scale, true, hover_btn == 3)
+    }
+    draw_waveform(mut frame, ds, m.scrub_rect, m.scale, curr, progress)
+
+    let rate_str = if rate < 0.75 { "0.5×" } else if rate < 1.5 { "1×" } else if rate < 3.0 { "2×" } else { "4×" }
+    let spd_cx = (m.speed_btn.x + m.speed_btn.w * 0.5) * m.scale
+    let spd_cy = m.bar_cy * m.scale
+    let (sr, sg, sb): (i32, i32, i32) = if hover_btn == 4 { (243, 34, 65) } else { (249, 221, 220) }
+    draw_text(mut frame, FACE_MONO, m.bar_fs * m.scale, 0.0, spd_cx, spd_cy, ALIGN_CENTER, YMODE_MIDDLE, sr, sg, sb, 255, rate_str)
+    draw_expand_button(mut frame, m.expand_btn, m.scale, hover_btn == 5)
+
+    // 11. Hover tooltip (#tip)
+    if show_tip {
+        if focus_cluster is .Some(ci) {
+            if ci < clusters.len && !clusters[ci].name.is_empty() {
+                let cl = clusters[ci]
+                let fc_s = format_commas(cl.file_count)
+                let csuf = if cl.commit_count == 1u64 { "" } else { "s" }
+                let tip_txt = "/${cl.name} · ${fc_s} files · ${cl.commit_count} commit${csuf}"
+                let tip_fs = 12.0 * m.scale
+                let tw = measure_text(FACE_MONO, tip_fs, 0.0, tip_txt) / m.scale + 22.0
+                let th = 28.0
+                let tx = clamp_f64(hover_x + 12.0, 5.0, m.win_w - tw - 6.0)
+                let ty = clamp_f64(hover_y + 18.0, 5.0, m.scene_h - th - 6.0)
+                frame.round_rect_px(
+                    tx * m.scale,
+                    ty * m.scale,
+                    tw * m.scale,
+                    th * m.scale,
+                    4.0 * m.scale,
+                    28.0, 13.0, 16.0, 0.937,
+                    1.0 * m.scale,
+                    99.0, 48.0, 58.0, 1.0,
+                )
+                draw_text(mut frame, FACE_MONO, tip_fs, 0.0, (tx + 11.0) * m.scale, (ty + th * 0.5) * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 236, 225, 222, 255, tip_txt)
+            }
+        }
+    }
+
+    labels
+}

@@ -1,0 +1,68 @@
+namespace bloodline
+
+pub const EV_NONE: i32 = 0
+pub const EV_QUIT: i32 = 1
+pub const EV_RESIZE: i32 = 2
+pub const EV_MOUSE_MOVE: i32 = 3
+pub const EV_MOUSE_DOWN: i32 = 4
+pub const EV_MOUSE_UP: i32 = 5
+pub const EV_MOUSE_LEAVE: i32 = 6
+pub const EV_KEY_DOWN: i32 = 7
+
+pub const KEY_NONE: i32 = 0
+pub const KEY_SPACE: i32 = 1
+pub const KEY_LEFT: i32 = 2
+pub const KEY_RIGHT: i32 = 3
+pub const KEY_ESCAPE: i32 = 4
+pub const KEY_F: i32 = 5
+
+pub const CUR_DEFAULT: i32 = 0
+pub const CUR_POINTER: i32 = 1
+pub const CUR_EW: i32 = 2
+
+pub const FACE_TITLE: i32 = 0
+pub const FACE_MONO: i32 = 1
+
+pub const ALIGN_LEFT: i32 = 0
+pub const ALIGN_CENTER: i32 = 1
+pub const ALIGN_RIGHT: i32 = 2
+
+pub const YMODE_TOP: i32 = 0
+pub const YMODE_MIDDLE: i32 = 1
+pub const YMODE_BASELINE: i32 = 2
+
+extern service Host {
+    fn font_init(anton_path: [u8], mono_path: [u8]) -> i32 = "bloodline_font_init"
+    fn font_shutdown() = "bloodline_font_shutdown"
+    fn font_measure(face_id: i32, size_px: f64, letter_spacing: f64, text: [u8]) -> f64 = "bloodline_font_measure"
+    fn font_draw(
+        mut rgba: [u8],
+        bw: i32,
+        bh: i32,
+        face_id: i32,
+        size_px: f64,
+        letter_spacing: f64,
+        x: f64,
+        y: f64,
+        align: i32,
+        y_mode: i32,
+        cr: i32,
+        cg: i32,
+        cb: i32,
+        ca: i32,
+        text: [u8],
+    ) = "bloodline_font_draw"
+    fn write_png(path: [u8], rgba: [u8], w: i32, h: i32) -> i32 = "bloodline_write_png"
+    fn win_open(w: i32, h: i32, title: [u8]) -> i32 = "bloodline_win_open"
+    fn win_close() = "bloodline_win_close"
+    fn win_size(mut out_wh: [i32]) = "bloodline_win_size"
+    fn win_scale() -> f64 = "bloodline_win_scale"
+    fn win_set_cursor(kind: i32) = "bloodline_win_set_cursor"
+    fn win_toggle_fullscreen() = "bloodline_win_toggle_fullscreen"
+    fn win_exit_fullscreen() = "bloodline_win_exit_fullscreen"
+    fn win_present(rgba: [u8], w: i32, h: i32) -> i32 = "bloodline_win_present"
+    fn win_poll(mut out_ev: [i32]) -> i32 = "bloodline_win_poll"
+    fn now_ms() -> u64 = "bloodline_now_ms"
+    fn sleep_ms(ms: u32) = "bloodline_sleep_ms"
+    fn copy_bytes(mut dst: [u8], src: [u8]) = "bloodline_copy_bytes"
+}
