@@ -42,12 +42,15 @@ Render a single frame headlessly to PNG at desktop, compact, or phone dimensions
 
 ## Controls
 
-- `Space` toggles play and pause.
-- `Left` and `Right` step to the previous or next commit.
-- Clicking a directory pill or cluster jumps to the next commit that touches that directory.
-- Hovering a directory shows its file and commit counts.
+- `Space` or clicking the heart toggles play and pause.
+- `Left`, `Right`, or the mouse wheel steps to the previous or next commit.
+- Clicking a directory pill or cluster jumps to the next commit touching that directory and fires a live pulse from the heart.
+- Right-clicking a directory pill or cluster pins playback and stepping to that directory.
+- Hovering a directory shows its file and commit counts; hovering a lit file dot shows its exact path.
+- Clicking a lit file dot or the commit subject toggles a touched-files list above the bottom bar.
+- Clicking the red commit hash opens that commit on GitHub.
 - Clicking or dragging the heartbeat waveform scrubs through history.
-- `F` toggles fullscreen, and `Escape` exits fullscreen.
+- `F` toggles fullscreen, and `Escape` dismisses overlays or exits fullscreen.
 
 ## Project layout
 

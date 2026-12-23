@@ -258,14 +258,34 @@ pub struct FrameView {
     pub is_playing: bool
     pub rate: f64
     pub focus_cluster: Option<u64>
+    pub pinned_cluster: Option<u64>
+    pub hover_file: Option<u64>
     pub hover_x: f64
     pub hover_y: f64
     pub show_tip: bool
+    pub show_files_popover: bool
     pub hover_btn: i32
+    pub hover_sha: bool
+    pub hover_log: bool
+    pub manual_ring_age: f64
+}
+
+priv fn cluster_commit_ordinal(ds: RepoDataset, dir_name: str, curr: u64) -> Option<u64> {
+    let ord: u64 = 0u64
+    for i in 0u64..ds.events.len() {
+        let matched = for f in ds.events[i].files {
+            if top_folder(f) == dir_name { break true }
+        } else { false }
+        if matched {
+            ord += 1u64
+            if i == curr { return .Some(ord) }
+        }
+    }
+    .None
 }
 
 /// Renders one complete animated frame (circulatory pulse, particles, labels, header, footer, tooltip).
-/// Returns updated LabelBox positions for interactive hit testing.
+/// Returns updated hit regions for interactive picking.
 pub fn render_frame(
     mut frame: Canvas,
     plate: Canvas,
@@ -276,13 +296,15 @@ pub fn render_frame(
     ambient: [AmbientSpark],
     file_points: Map<str, FilePoint>,
     fv: FrameView,
-) -> Vec<LabelBox> needs { Host } {
+) -> FrameHitData needs { Host } {
     let t = fv.t
     let curr = fv.curr
     let progress = fv.progress
     let is_playing = fv.is_playing
     let rate = fv.rate
     let focus_cluster = fv.focus_cluster
+    let pinned_cluster = fv.pinned_cluster
+    let hover_file = fv.hover_file
     let hover_x = fv.hover_x
     let hover_y = fv.hover_y
     let show_tip = fv.show_tip
@@ -301,6 +323,14 @@ pub fn render_frame(
     let ring_r = ((if m.compact_canvas { 69.0 } else { 54.0 }) + heart_phase * 52.0) * unit
     frame.ring_px(op.x, op.y, ring_r, 1.35 * unit, 251.0, 42.0, 55.0, ring_alpha)
 
+    // Manual heart click shockwave ring
+    if fv.manual_ring_age >= 0.0 && fv.manual_ring_age < 1.15 {
+        let mp = fv.manual_ring_age / 1.15
+        let inv_m = 1.0 - mp
+        let mrad = (m.heart_r + mp * 115.0) * unit
+        frame.ring_px(op.x, op.y, mrad, (2.2 * inv_m + 0.8) * unit, 255.0, 224.0, 207.0, 0.92 * inv_m * inv_m)
+    }
+
     // 2. Continuously drifting ambient sparks along vessels (clipped outside heart)
     for sp in ambient {
         let raw_z = t * (0.12 + sp.speed_u * 0.28) + sp.phase
@@ -315,6 +345,7 @@ pub fn render_frame(
 
     // 3. Active commit arteries, comet pulse, and glowing affected files
     let lit_indices = Set.new<u64>()
+    let active_files: Vec<ActiveFileHit> = []
     if curr < ds.events.len() {
         let ev = ds.events[curr]
         for f in ev.files {
@@ -383,10 +414,15 @@ pub fn render_frame(
                 let fpix = to_pix(m, fp.x, fp.y)
                 trace.push(fpix)
 
-                frame.polyline_px(trace.view_of(), 1.6 * unit, 255.0, 124.0, 103.0, 0.73 * amp, HeartMask.none())
-                frame.glow_px(fpix.x, fpix.y, 35.0 * unit, 255.0, 50.0, 25.0, 0.95 * amp)
-                frame.disk_px(fpix.x, fpix.y, 4.5 * unit, 255.0, 247.0, 213.0, 1.0)
-                frame.ring_px(fpix.x, fpix.y, (9.0 + 12.0 * progress) * unit, 1.35 * unit, 255.0, 171.0, 145.0, 1.0)
+                let is_hov_file = match hover_file {
+                    .Some(hfi) => hfi == fi
+                    .None => false
+                }
+                frame.polyline_px(trace.view_of(), (if is_hov_file { 2.4 } else { 1.6 }) * unit, 255.0, 124.0, 103.0, if is_hov_file { 0.96 } else { 0.73 * amp }, HeartMask.none())
+                frame.glow_px(fpix.x, fpix.y, (if is_hov_file { 44.0 } else { 35.0 }) * unit, 255.0, 50.0, 25.0, if is_hov_file { 1.0 } else { 0.95 * amp })
+                frame.disk_px(fpix.x, fpix.y, (if is_hov_file { 5.6 } else { 4.5 }) * unit, 255.0, 247.0, 213.0, 1.0)
+                frame.ring_px(fpix.x, fpix.y, (9.0 + 12.0 * progress) * unit, (if is_hov_file { 2.0 } else { 1.35 }) * unit, 255.0, if is_hov_file { 236.0 } else { 171.0 }, if is_hov_file { 220.0 } else { 145.0 }, 1.0)
+                active_files.push(ActiveFileHit { file_idx: fi, x: fpix.x / m.scale, y: fpix.y / m.scale })
             }
         }
     }
@@ -411,7 +447,11 @@ pub fn render_frame(
             .Some(fc) => fc == ci
             .None => false
         }
-        let lit_up = lit_indices.contains(ci) || is_focus
+        let is_pinned = match pinned_cluster {
+            .Some(pc) => pc == ci
+            .None => false
+        }
+        let lit_up = lit_indices.contains(ci) || is_focus || is_pinned
         let lx = if m.compact_canvas && cl.idx < 6u64 {
             m.win_w * phone_pos[cl.idx].0
         } else {
@@ -436,6 +476,8 @@ pub fn render_frame(
         let s1y = ly * m.scale
         if lit_up {
             frame.segment_px(s0x, s0y, s1x, s1y, 0.83 * m.scale, 252.0, 82.0, 105.0, 0.667, false, HeartMask.none())
+            let border_w = if is_pinned { 1.6 * m.scale } else { 0.8 * m.scale }
+            let (br, bg, bb): (f64, f64, f64) = if is_pinned { (255.0, 244.0, 233.0) } else { (255.0, 82.0, 98.0) }
             frame.round_rect_px(
                 (clamped_x - pw * 0.5) * m.scale,
                 (ly - ph * 0.5) * m.scale,
@@ -443,8 +485,8 @@ pub fn render_frame(
                 ph * m.scale,
                 2.6 * m.scale,
                 232.0, 30.0, 58.0, 1.0,
-                0.8 * m.scale,
-                255.0, 82.0, 98.0, 1.0,
+                border_w,
+                br, bg, bb, 1.0,
             )
             draw_text(mut frame, FACE_MONO, em_px, 0.0, (clamped_x - pw * 0.5 + 0.49 * em) * m.scale, (ly + 0.04 * em) * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 240, 235, 255, "/")
         } else {
@@ -547,6 +589,8 @@ pub fn render_frame(
     }
 
     // 8. Footer commit log row (identicon, author, short sha, subject, commit count)
+    let sha_rect = RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let log_rect = RectF { x: m.pad, y: m.log_y - 4.0, w: m.win_w - 2.0 * m.pad, h: max_f64(18.0, m.divider_y - m.log_y + 2.0) }
     if curr < ds.events.len() {
         let ev = ds.events[curr]
         let log_px = m.log_fs * m.scale
@@ -559,13 +603,20 @@ pub fn render_frame(
         let author_x = lx * m.scale
         draw_text(mut frame, FACE_MONO, log_px, 0.0, author_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 243, 235, 255, ev.author)
         let sha_x = author_x + measure_text(FACE_MONO, log_px, 0.0, ev.author) + 0.83 * log_px
-        draw_text(mut frame, FACE_MONO, log_px, 0.0, sha_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 81, 99, 255, ev.sha)
+        let sha_w = measure_text(FACE_MONO, log_px, 0.0, ev.sha)
+        sha_rect = RectF { x: sha_x / m.scale - 3.0, y: m.log_y - 2.0, w: sha_w / m.scale + 6.0, h: id_sz + 4.0 }
+        let (shr, shg, shb): (i32, i32, i32) = if fv.hover_sha { (255, 128, 138) } else { (255, 81, 99) }
+        draw_text(mut frame, FACE_MONO, log_px, 0.0, sha_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, shr, shg, shb, 255, ev.sha)
+        if fv.hover_sha {
+            frame.fill_rect_px(sha_x, (row1_cy + m.log_fs * 0.52) * m.scale, sha_w, max_f64(1.0, 1.0 * m.scale), 255.0, 128.0, 138.0, 0.85)
+        }
 
+        let (sub_r, sub_g, sub_b): (i32, i32, i32) = if fv.hover_log || fv.show_files_popover { (235, 218, 220) } else { (184, 162, 164) }
         if m.phone {
             let row2_cy = m.log_y + id_sz + 6.0 + m.log_fs * 0.55
             let max_sub_px = (m.win_w - 2.0 * m.pad) * m.scale
             let shown_sub = fit_text_ellipsis(FACE_MONO, log_px, ev.subject, max_sub_px)
-            draw_text(mut frame, FACE_MONO, log_px, 0.0, m.pad * m.scale, row2_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 184, 162, 164, 255, shown_sub)
+            draw_text(mut frame, FACE_MONO, log_px, 0.0, m.pad * m.scale, row2_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, sub_r, sub_g, sub_b, 255, shown_sub)
         } else {
             let count_text = "${curr + 1u64} / ${ds.events.len()} commits"
             let count_px = 0.85 * log_px
@@ -573,10 +624,10 @@ pub fn render_frame(
             let count_w = measure_text(FACE_MONO, count_px, count_sp, count_text)
             draw_text(mut frame, FACE_MONO, count_px, count_sp, right_x, row1_cy * m.scale, ALIGN_RIGHT, YMODE_MIDDLE, 194, 164, 167, 255, count_text)
 
-            let sub_x = sha_x + measure_text(FACE_MONO, log_px, 0.0, ev.sha) + 0.83 * log_px
+            let sub_x = sha_x + sha_w + 0.83 * log_px
             let max_sub_px = (right_x - count_w - 0.83 * log_px) - sub_x
             let shown_sub = fit_text_ellipsis(FACE_MONO, log_px, ev.subject, max_sub_px)
-            draw_text(mut frame, FACE_MONO, log_px, 0.0, sub_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 184, 162, 164, 255, shown_sub)
+            draw_text(mut frame, FACE_MONO, log_px, 0.0, sub_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, sub_r, sub_g, sub_b, 255, shown_sub)
         }
     }
 
@@ -598,33 +649,105 @@ pub fn render_frame(
     draw_text(mut frame, FACE_MONO, m.bar_fs * m.scale, 0.0, spd_cx, spd_cy, ALIGN_CENTER, YMODE_MIDDLE, sr, sg, sb, 255, rate_str)
     draw_expand_button(mut frame, m.expand_btn, m.scale, hover_btn == 5)
 
-    // 11. Hover tooltip (#tip)
-    if show_tip {
+    // 11. Compact touched-files popover (opened by clicking commit log or an active file dot)
+    if fv.show_files_popover && curr < ds.events.len() {
+        let ev = ds.events[curr]
+        let total_files = ev.files.len()
+        if total_files > 0u64 {
+            let show_n = if total_files > 10u64 { 10u64 } else { total_files }
+            let extra = if total_files > show_n { total_files - show_n } else { 0u64 }
+            let rows = show_n + (if extra > 0u64 { 1u64 } else { 0u64 })
+            let pop_fs = clamp_f64(m.log_fs * 0.86, 10.5, 14.0)
+            let pop_px = pop_fs * m.scale
+            let row_h = pop_fs * 1.65
+            let head_h = pop_fs * 1.9
+            let pad_x = 14.0
+            let pad_y = 10.0
+            let fsuf = if total_files == 1u64 { "" } else { "s" }
+            let head_txt = "${ev.sha} · ${total_files} file${fsuf} touched"
+            let max_line_w = measure_text(FACE_MONO, pop_px, 0.0, head_txt) / m.scale
+            for fi in 0u64..show_n {
+                let lw = measure_text(FACE_MONO, pop_px, 0.0, ev.files[fi]) / m.scale
+                if lw > max_line_w { max_line_w = lw }
+            }
+            let max_pop_w = m.win_w - 2.0 * m.pad
+            let pop_w = min_f64(max_pop_w, max_line_w + pad_x * 2.0 + 8.0)
+            let pop_h = pad_y * 2.0 + head_h + rows.to_f64() * row_h
+            let pop_x = m.pad
+            let pop_y = max_f64(m.top_pad + 10.0, m.foot_y - pop_h - 10.0)
+            frame.round_rect_px(
+                pop_x * m.scale,
+                pop_y * m.scale,
+                pop_w * m.scale,
+                pop_h * m.scale,
+                4.0 * m.scale,
+                24.0, 11.0, 14.0, 0.96,
+                1.0 * m.scale,
+                99.0, 48.0, 58.0, 1.0,
+            )
+            let hy = pop_y + pad_y + head_h * 0.42
+            draw_text(mut frame, FACE_MONO, pop_px, 0.0, (pop_x + pad_x) * m.scale, hy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 110, 122, 255, head_txt)
+            frame.fill_rect_px((pop_x + pad_x) * m.scale, (pop_y + pad_y + head_h - 3.0) * m.scale, (pop_w - 2.0 * pad_x) * m.scale, max_f64(1.0, 1.0 * m.scale), 70.0, 37.0, 42.0, 1.0)
+            let max_text_px = (pop_w - pad_x * 2.0) * m.scale
+            for fi in 0u64..show_n {
+                let ry = pop_y + pad_y + head_h + (fi.to_f64() + 0.5) * row_h
+                let is_hf = match hover_file {
+                    .Some(hfi) => hfi == fi
+                    .None => false
+                }
+                let shown = fit_text_ellipsis(FACE_MONO, pop_px, ev.files[fi], max_text_px)
+                let (fr, fg, fb): (i32, i32, i32) = if is_hf { (255, 244, 233) } else { (214, 194, 197) }
+                draw_text(mut frame, FACE_MONO, pop_px, 0.0, (pop_x + pad_x) * m.scale, ry * m.scale, ALIGN_LEFT, YMODE_MIDDLE, fr, fg, fb, 255, shown)
+            }
+            if extra > 0u64 {
+                let ry = pop_y + pad_y + head_h + (show_n.to_f64() + 0.5) * row_h
+                draw_text(mut frame, FACE_MONO, pop_px, 0.0, (pop_x + pad_x) * m.scale, ry * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 181, 157, 162, 255, "+${extra} more files")
+            }
+        }
+    }
+
+    // 12. Hover tooltip (#tip): active file path takes priority over directory cluster
+    let tip_txt = ""
+    if hover_file is .Some(fi) {
+        if curr < ds.events.len() && fi < ds.events[curr].files.len() {
+            tip_txt = ds.events[curr].files[fi].clone()
+        }
+    } else if show_tip {
         if focus_cluster is .Some(ci) {
             if ci < clusters.len && !clusters[ci].name.is_empty() {
                 let cl = clusters[ci]
                 let fc_s = format_commas(cl.file_count)
                 let csuf = if cl.commit_count == 1u64 { "" } else { "s" }
-                let tip_txt = "/${cl.name} · ${fc_s} files · ${cl.commit_count} commit${csuf}"
-                let tip_fs = 12.0 * m.scale
-                let tw = measure_text(FACE_MONO, tip_fs, 0.0, tip_txt) / m.scale + 22.0
-                let th = 28.0
-                let tx = clamp_f64(hover_x + 12.0, 5.0, m.win_w - tw - 6.0)
-                let ty = clamp_f64(hover_y + 18.0, 5.0, m.scene_h - th - 6.0)
-                frame.round_rect_px(
-                    tx * m.scale,
-                    ty * m.scale,
-                    tw * m.scale,
-                    th * m.scale,
-                    4.0 * m.scale,
-                    28.0, 13.0, 16.0, 0.937,
-                    1.0 * m.scale,
-                    99.0, 48.0, 58.0, 1.0,
-                )
-                draw_text(mut frame, FACE_MONO, tip_fs, 0.0, (tx + 11.0) * m.scale, (ty + th * 0.5) * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 236, 225, 222, 255, tip_txt)
+                let pin_tag = match pinned_cluster {
+                    .Some(pc) if pc == ci => " · pinned"
+                    _ => ""
+                }
+                let ord_tag = match cluster_commit_ordinal(ds, cl.name, curr) {
+                    .Some(ord) => " · ${ord}/${cl.commit_count}"
+                    .None => ""
+                }
+                tip_txt = "/${cl.name} · ${fc_s} files · ${cl.commit_count} commit${csuf}${ord_tag}${pin_tag}"
             }
         }
     }
+    if !tip_txt.is_empty() {
+        let tip_fs = 12.0 * m.scale
+        let tw = measure_text(FACE_MONO, tip_fs, 0.0, tip_txt) / m.scale + 22.0
+        let th = 28.0
+        let tx = clamp_f64(hover_x + 12.0, 5.0, m.win_w - tw - 6.0)
+        let ty = clamp_f64(hover_y + 18.0, 5.0, m.scene_h - th - 6.0)
+        frame.round_rect_px(
+            tx * m.scale,
+            ty * m.scale,
+            tw * m.scale,
+            th * m.scale,
+            4.0 * m.scale,
+            28.0, 13.0, 16.0, 0.937,
+            1.0 * m.scale,
+            99.0, 48.0, 58.0, 1.0,
+        )
+        draw_text(mut frame, FACE_MONO, tip_fs, 0.0, (tx + 11.0) * m.scale, (ty + th * 0.5) * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 236, 225, 222, 255, tip_txt)
+    }
 
-    labels
+    FrameHitData { labels, active_files, sha_rect, log_rect }
 }

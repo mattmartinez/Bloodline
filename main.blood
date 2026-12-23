@@ -182,9 +182,20 @@ priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
                 let cur = player.on_mouse_move(ev_buf[1u64].to_f64(), ev_buf[2u64].to_f64())
                 Host.win_set_cursor(cur)
             } else if kind == EV_MOUSE_DOWN {
-                if player.on_mouse_down(ev_buf[1u64].to_f64(), ev_buf[2u64].to_f64()) {
+                let act = player.on_mouse_down(ev_buf[1u64].to_f64(), ev_buf[2u64].to_f64())
+                if act == ACT_TOGGLE_FULLSCREEN {
                     Host.win_toggle_fullscreen()
+                } else if act == ACT_OPEN_COMMIT_URL {
+                    let url = player.current_commit_url()
+                    if !url.is_empty() {
+                        let ub = std.bytes.of_str(url)
+                        let _ = Host.open_url(ub.view_of())
+                    }
                 }
+            } else if kind == EV_MOUSE_RIGHT_DOWN {
+                player.on_mouse_right_down(ev_buf[1u64].to_f64(), ev_buf[2u64].to_f64())
+            } else if kind == EV_MOUSE_WHEEL {
+                player.on_wheel(ev_buf[1u64])
             } else if kind == EV_MOUSE_UP {
                 player.on_mouse_up()
             } else if kind == EV_MOUSE_LEAVE {
@@ -192,8 +203,8 @@ priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
                 Host.win_set_cursor(CUR_DEFAULT)
             } else if kind == EV_KEY_DOWN {
                 let act = player.on_key(ev_buf[1u64])
-                if act == 1 { Host.win_toggle_fullscreen() }
-                else if act == 2 { Host.win_exit_fullscreen() }
+                if act == ACT_TOGGLE_FULLSCREEN { Host.win_toggle_fullscreen() }
+                else if act == ACT_EXIT_FULLSCREEN { Host.win_exit_fullscreen() }
             }
         }
         if !running { break }

@@ -16,8 +16,10 @@
 #define BL_EV_MOUSE_MOVE  3
 #define BL_EV_MOUSE_DOWN  4
 #define BL_EV_MOUSE_UP    5
-#define BL_EV_MOUSE_LEAVE 6
-#define BL_EV_KEY_DOWN    7
+#define BL_EV_MOUSE_LEAVE      6
+#define BL_EV_KEY_DOWN         7
+#define BL_EV_MOUSE_RIGHT_DOWN 8
+#define BL_EV_MOUSE_WHEEL      9
 
 // Key codes returned to Blood
 #define BL_KEY_NONE   0
@@ -463,6 +465,18 @@ int32_t bloodline_win_poll(int32_t *out_ev, size_t out_len) {
                     out_ev[1] = (int32_t)lroundf(ev.button.x);
                     out_ev[2] = (int32_t)lroundf(ev.button.y);
                     return 1;
+                } else if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    out_ev[0] = BL_EV_MOUSE_RIGHT_DOWN;
+                    out_ev[1] = (int32_t)lroundf(ev.button.x);
+                    out_ev[2] = (int32_t)lroundf(ev.button.y);
+                    return 1;
+                }
+                break;
+            case SDL_EVENT_MOUSE_WHEEL:
+                if (ev.wheel.y != 0.0f) {
+                    out_ev[0] = BL_EV_MOUSE_WHEEL;
+                    out_ev[1] = ev.wheel.y > 0.0f ? 1 : -1;
+                    return 1;
                 }
                 break;
             case SDL_EVENT_MOUSE_BUTTON_UP:
@@ -509,4 +523,11 @@ void bloodline_copy_bytes(uint8_t *dst, size_t dst_len, const uint8_t *src, size
     if (!dst || !src) return;
     size_t n = dst_len < src_len ? dst_len : src_len;
     if (n > 0) memcpy(dst, src, n);
+}
+
+int32_t bloodline_open_url(const uint8_t *url, size_t len) {
+    if (!url || len == 0) return 0;
+    char buf[1024];
+    copy_cstr(buf, sizeof(buf), url, len);
+    return SDL_OpenURL(buf) ? 1 : 0;
 }

@@ -135,8 +135,24 @@ test "player stepping, rate cycling, scrubbing, and keyboard controls" {
     p.cycle_rate()
     assert p.rate == 1.0
 
-    // Clicking waveform scrubs and pauses
+    // Clicking waveform scrubs and pauses at peak pulse clarity
     p.scrub_at(p.m.scrub_rect.x + 4.0)
     assert !p.playing
     assert p.curr == 0u64
+    assert p.progress == 0.22
+
+    // Clicking the heart emits a manual shockwave ring and toggles playback
+    let hx = p.m.scene_ox + p.m.origin_x * p.m.scene_scale
+    let hy = p.m.scene_oy + p.m.origin_y * p.m.scene_scale
+    let _ = p.on_mouse_down(hx, hy)
+    assert p.playing
+    assert p.manual_ring_age == 0.0
+
+    // Right-clicking a cluster pins its commit stream, and Escape clears the pin
+    let cx = p.m.scene_ox + p.clusters[0u64].x * p.m.scene_scale
+    let cy = p.m.scene_oy + p.clusters[0u64].y * p.m.scene_scale
+    p.on_mouse_right_down(cx, cy)
+    assert p.pinned_cluster is .Some(0u64)
+    let _ = p.on_key(KEY_ESCAPE)
+    assert p.pinned_cluster.is_none()
 }

@@ -2,6 +2,10 @@
 namespace bloodline
 
 pub const COMMIT_PERIOD_SEC: f64 = 3.15
+pub const ACT_NONE: i32 = 0
+pub const ACT_TOGGLE_FULLSCREEN: i32 = 1
+pub const ACT_EXIT_FULLSCREEN: i32 = 2
+pub const ACT_OPEN_COMMIT_URL: i32 = 3
 
 pub struct Player {
     pub ds: RepoDataset
@@ -13,16 +17,26 @@ pub struct Player {
     pub ambient: Vec<AmbientSpark>
     pub file_points: Map<str, FilePoint>
     pub labels: Vec<LabelBox>
+    pub active_files: Vec<ActiveFileHit>
+    pub sha_rect: RectF
+    pub log_rect: RectF
     pub t: f64
     pub curr: u64
     pub progress: f64
     pub rate: f64
     pub playing: bool
+    pub pulse_remaining: f64
+    pub manual_ring_age: f64
     pub focus_cluster: Option<u64>
+    pub pinned_cluster: Option<u64>
+    pub hover_file: Option<u64>
     pub hover_x: f64
     pub hover_y: f64
     pub show_tip: bool
+    pub show_files_popover: bool
     pub hover_btn: i32
+    pub hover_sha: bool
+    pub hover_log: bool
     pub scrubbing: bool
     pub dirty: bool
 }
@@ -43,16 +57,26 @@ pub fn Player.new(move ds: RepoDataset, win_w: f64, win_h: f64, scale: f64, star
         ambient,
         file_points,
         labels: [],
+        active_files: [],
+        sha_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+        log_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
         t: 0.0,
         curr: clamped_commit,
         progress: clamp_f64(start_progress, 0.0, 0.999),
         rate: 1.0,
         playing,
+        pulse_remaining: 0.0,
+        manual_ring_age: -1.0,
         focus_cluster: .None,
+        pinned_cluster: .None,
+        hover_file: .None,
         hover_x: 0.0,
         hover_y: 0.0,
         show_tip: false,
+        show_files_popover: false,
         hover_btn: 0,
+        hover_sha: false,
+        hover_log: false,
         scrubbing: false,
         dirty: true,
     }
@@ -74,16 +98,62 @@ pub fn Player.resize(mut p: Player, win_w: f64, win_h: f64, scale: f64) {
     p.dirty = true
 }
 
-pub fn Player.tick(mut p: Player, dt_sec: f64) {
-    if !p.playing || p.ds.events.is_empty() { return }
-    let dt = clamp_f64(dt_sec, 0.0, 0.09)
-    p.t = p.t + dt * p.rate
-    p.progress = p.progress + dt * p.rate / COMMIT_PERIOD_SEC
-    if p.progress >= 1.0 {
-        p.progress = p.progress - std.f64.floor(p.progress)
-        p.curr = (p.curr + 1u64) % p.ds.events.len()
+priv fn commit_touches_dir(ds: RepoDataset, idx: u64, dir_name: str) -> bool {
+    if idx >= ds.events.len() { return false }
+    for f in ds.events[idx].files {
+        if top_folder(f) == dir_name { return true }
     }
-    p.dirty = true
+    false
+}
+
+pub fn Player.next_commit_index(p: Player, forward: bool) -> u64 {
+    let n = p.ds.events.len()
+    if n == 0u64 { return 0u64 }
+    if p.pinned_cluster is .Some(ci) {
+        if ci < p.clusters.len() {
+            let name = p.clusters[ci].name.clone()
+            for step in 1u64..=n {
+                let id = if forward {
+                    (p.curr + step) % n
+                } else {
+                    (p.curr + n - (step % n)) % n
+                }
+                if commit_touches_dir(p.ds, id, name) {
+                    return id
+                }
+            }
+        }
+    }
+    if forward { (p.curr + 1u64) % n } else { (p.curr + n - 1u64) % n }
+}
+
+pub fn Player.tick(mut p: Player, dt_sec: f64) {
+    if p.ds.events.is_empty() { return }
+    let dt = clamp_f64(dt_sec, 0.0, 0.09)
+    let moved = false
+    if p.manual_ring_age >= 0.0 {
+        p.manual_ring_age = p.manual_ring_age + dt
+        if p.manual_ring_age >= 1.15 {
+            p.manual_ring_age = -1.0
+        }
+        moved = true
+    }
+    if p.playing {
+        p.t = p.t + dt * p.rate
+        p.progress = p.progress + dt * p.rate / COMMIT_PERIOD_SEC
+        if p.progress >= 1.0 {
+            p.progress = p.progress - std.f64.floor(p.progress)
+            p.curr = p.next_commit_index(true)
+        }
+        moved = true
+    } else if p.pulse_remaining > 0.0 {
+        // Animate a single crisp outward pulse so clicks feel alive even while paused
+        p.t = p.t + dt
+        p.pulse_remaining = max_f64(0.0, p.pulse_remaining - dt)
+        p.progress = min_f64(0.58, p.progress + dt / 1.85)
+        moved = true
+    }
+    if moved { p.dirty = true }
 }
 
 pub fn Player.skip(mut p: Player, target: i64) {
@@ -93,12 +163,38 @@ pub fn Player.skip(mut p: Player, target: i64) {
     let idx = ((target % ni) + ni) % ni
     p.curr = idx.to_u64()
     p.progress = 0.02
+    p.pulse_remaining = 1.05
     p.dirty = true
+}
+
+pub fn Player.step_commit(mut p: Player, forward: bool) {
+    let next = p.next_commit_index(forward)
+    p.skip(next.to_i64())
 }
 
 pub fn Player.cycle_rate(mut p: Player) {
     p.rate = if p.rate >= 3.5 { 0.5 } else { p.rate * 2.0 }
     p.dirty = true
+}
+
+pub fn Player.hit_heart(p: Player, x: f64, y: f64) -> bool {
+    let hx = p.m.scene_ox + p.m.origin_x * p.m.scene_scale
+    let hy = p.m.scene_oy + p.m.origin_y * p.m.scene_scale
+    hypot_f64(x - hx, y - hy) <= p.m.heart_r * p.m.scene_scale
+}
+
+pub fn Player.hit_active_file(p: Player, x: f64, y: f64) -> Option<u64> {
+    if y > p.m.scene_h { return .None }
+    let best_d = 16.0
+    let best: Option<u64> = .None
+    for af in p.active_files {
+        let d = hypot_f64(x - af.x, y - af.y)
+        if d < best_d {
+            best_d = d
+            best = .Some(af.file_idx)
+        }
+    }
+    best
 }
 
 pub fn Player.hit_cluster(p: Player, x: f64, y: f64) -> Option<u64> {
@@ -134,9 +230,13 @@ pub fn Player.scrub_at(mut p: Player, x: f64) {
     if n == 0u64 { return }
     let r = p.m.scrub_rect
     let frac = clamp_f64((x - (r.x + 4.0)) / max_f64(1.0, r.w - 8.0), 0.0, 1.0)
-    let target = std.f64.round(frac * (if n > 1u64 { (n - 1u64).to_f64() } else { 0.0 })).to_i64()
+    let target = std.f64.round(frac * (if n > 1u64 { (n - 1u64).to_f64() } else { 0.0 })).to_u64()
     p.playing = false
-    p.skip(target)
+    p.pulse_remaining = 0.0
+    p.curr = if target >= n { n - 1u64 } else { target }
+    // Land at peak visual clarity so comet spark and file rings read immediately when scrubbing
+    p.progress = 0.22
+    p.dirty = true
 }
 
 pub fn Player.jump_to_cluster_commit(mut p: Player, cidx: u64) {
@@ -145,14 +245,17 @@ pub fn Player.jump_to_cluster_commit(mut p: Player, cidx: u64) {
     let name = p.clusters[cidx].name.clone()
     for step in 1u64..=n {
         let id = (p.curr + step) % n
-        let ev = p.ds.events[id]
-        for f in ev.files {
-            if top_folder(f) == name {
-                p.skip(id.to_i64())
-                return
-            }
+        if commit_touches_dir(p.ds, id, name) {
+            p.skip(id.to_i64())
+            return
         }
     }
+}
+
+pub fn Player.current_commit_url(p: Player) -> str {
+    if p.curr >= p.ds.events.len() { return "" }
+    let sha = p.ds.events[p.curr].sha
+    "https://github.com/${p.ds.owner}/${p.ds.repo}/commit/${sha}"
 }
 
 /// Returns desired cursor kind (`CUR_DEFAULT`, `CUR_POINTER`, `CUR_EW`).
@@ -164,17 +267,52 @@ pub fn Player.on_mouse_move(mut p: Player, x: f64, y: f64) -> i32 {
         return CUR_EW
     }
     let btn = p.hit_button(x, y)
-    if btn != p.hover_btn {
+    let on_sha = p.sha_rect.contains(x, y)
+    let on_log = !on_sha && p.log_rect.contains(x, y)
+    if btn != p.hover_btn || on_sha != p.hover_sha || on_log != p.hover_log {
         p.hover_btn = btn
+        p.hover_sha = on_sha
+        p.hover_log = on_log
         p.dirty = true
     }
     if p.m.scrub_rect.contains(x, y) {
-        if p.show_tip { p.show_tip = false; p.focus_cluster = .None; p.dirty = true }
+        if p.show_tip || p.hover_file.is_some() {
+            p.show_tip = false
+            p.focus_cluster = .None
+            p.hover_file = .None
+            p.dirty = true
+        }
         return CUR_EW
     }
-    if btn != 0 {
-        if p.show_tip { p.show_tip = false; p.focus_cluster = .None; p.dirty = true }
+    if btn != 0 || on_sha || on_log {
+        if p.show_tip || p.hover_file.is_some() {
+            p.show_tip = false
+            p.focus_cluster = .None
+            p.hover_file = .None
+            p.dirty = true
+        }
         return CUR_POINTER
+    }
+    if p.hit_heart(x, y) {
+        if p.show_tip || p.hover_file.is_some() {
+            p.show_tip = false
+            p.focus_cluster = .None
+            p.hover_file = .None
+            p.dirty = true
+        }
+        return CUR_POINTER
+    }
+    let fhit = p.hit_active_file(x, y)
+    if fhit.is_some() {
+        p.hover_file = fhit
+        p.focus_cluster = .None
+        p.show_tip = false
+        p.dirty = true
+        return CUR_POINTER
+    }
+    if p.hover_file.is_some() {
+        p.hover_file = .None
+        p.dirty = true
     }
     let hit = p.hit_cluster(x, y)
     let changed = match (hit, p.focus_cluster) {
@@ -191,40 +329,110 @@ pub fn Player.on_mouse_move(mut p: Player, x: f64, y: f64) -> i32 {
     if want_tip { CUR_POINTER } else { CUR_DEFAULT }
 }
 
-/// Returns true when fullscreen toggle was requested.
-pub fn Player.on_mouse_down(mut p: Player, x: f64, y: f64) -> bool {
+/// Returns action code (`ACT_NONE`, `ACT_TOGGLE_FULLSCREEN`, `ACT_OPEN_COMMIT_URL`).
+pub fn Player.on_mouse_down(mut p: Player, x: f64, y: f64) -> i32 {
     if p.m.scrub_rect.contains(x, y) {
+        p.show_files_popover = false
         p.scrubbing = true
         p.scrub_at(x)
-        return false
+        return ACT_NONE
     }
     let btn = p.hit_button(x, y)
     if btn == 1 {
         p.playing = !p.playing
+        p.pulse_remaining = 0.0
         p.dirty = true
-        return false
+        return ACT_NONE
     }
     if btn == 2 {
-        p.skip(p.curr.to_i64() - 1i64)
-        return false
+        p.step_commit(false)
+        return ACT_NONE
     }
     if btn == 3 {
-        p.skip(p.curr.to_i64() + 1i64)
-        return false
+        p.step_commit(true)
+        return ACT_NONE
     }
     if btn == 4 {
         p.cycle_rate()
-        return false
+        return ACT_NONE
     }
     if btn == 5 {
-        return true
+        return ACT_TOGGLE_FULLSCREEN
+    }
+    if p.sha_rect.contains(x, y) {
+        return ACT_OPEN_COMMIT_URL
+    }
+    if p.log_rect.contains(x, y) {
+        p.show_files_popover = !p.show_files_popover
+        p.dirty = true
+        return ACT_NONE
+    }
+    if p.hit_heart(x, y) {
+        p.manual_ring_age = 0.0
+        p.show_files_popover = false
+        if p.pinned_cluster.is_some() {
+            p.pinned_cluster = .None
+        } else {
+            p.playing = !p.playing
+        }
+        p.dirty = true
+        return ACT_NONE
+    }
+    if p.hit_active_file(x, y) is .Some(fi) {
+        p.hover_file = .Some(fi)
+        p.show_files_popover = !p.show_files_popover
+        p.dirty = true
+        return ACT_NONE
     }
     if p.hit_cluster(x, y) is .Some(ci) {
+        p.show_files_popover = false
         p.focus_cluster = .Some(ci)
         p.show_tip = true
+        p.manual_ring_age = 0.0
         p.jump_to_cluster_commit(ci)
+        return ACT_NONE
     }
-    false
+    if p.show_files_popover {
+        p.show_files_popover = false
+        p.dirty = true
+    } else if y <= p.m.scene_h {
+        // Clicking open darkness replays the current commit pulse from the heart
+        p.manual_ring_age = 0.0
+        p.progress = 0.02
+        p.pulse_remaining = 1.05
+        p.dirty = true
+    }
+    ACT_NONE
+}
+
+/// Right-clicking a directory pill pins or unpins playback to that directory's commit stream.
+pub fn Player.on_mouse_right_down(mut p: Player, x: f64, y: f64) {
+    if p.hit_cluster(x, y) is .Some(ci) {
+        let already = match p.pinned_cluster {
+            .Some(pc) => pc == ci
+            .None => false
+        }
+        if already {
+            p.pinned_cluster = .None
+        } else {
+            p.pinned_cluster = .Some(ci)
+            if ci < p.clusters.len() && !commit_touches_dir(p.ds, p.curr, p.clusters[ci].name) {
+                p.jump_to_cluster_commit(ci)
+            }
+        }
+        p.dirty = true
+    } else if p.pinned_cluster.is_some() {
+        p.pinned_cluster = .None
+        p.dirty = true
+    }
+}
+
+pub fn Player.on_wheel(mut p: Player, delta: i32) {
+    if delta > 0 {
+        p.step_commit(true)
+    } else if delta < 0 {
+        p.step_commit(false)
+    }
 }
 
 pub fn Player.on_mouse_up(mut p: Player) {
@@ -232,40 +440,50 @@ pub fn Player.on_mouse_up(mut p: Player) {
 }
 
 pub fn Player.on_mouse_leave(mut p: Player) {
-    if p.focus_cluster.is_some() || p.show_tip || p.hover_btn != 0 {
+    if p.focus_cluster.is_some() || p.hover_file.is_some() || p.show_tip || p.hover_btn != 0 || p.hover_sha || p.hover_log {
         p.focus_cluster = .None
+        p.hover_file = .None
         p.show_tip = false
         p.hover_btn = 0
+        p.hover_sha = false
+        p.hover_log = false
         p.dirty = true
     }
 }
 
-/// Handles keyboard shortcuts; returns 1 for toggle fullscreen, 2 for exit fullscreen, 0 otherwise.
+/// Handles keyboard shortcuts; returns `ACT_TOGGLE_FULLSCREEN`, `ACT_EXIT_FULLSCREEN`, or `ACT_NONE`.
 pub fn Player.on_key(mut p: Player, key: i32) -> i32 {
     if key == KEY_SPACE {
         p.playing = !p.playing
+        p.pulse_remaining = 0.0
         p.dirty = true
-        return 0
+        return ACT_NONE
     }
     if key == KEY_LEFT {
-        p.skip(p.curr.to_i64() - 1i64)
-        return 0
+        p.step_commit(false)
+        return ACT_NONE
     }
     if key == KEY_RIGHT {
-        p.skip(p.curr.to_i64() + 1i64)
-        return 0
+        p.step_commit(true)
+        return ACT_NONE
     }
     if key == KEY_F {
-        return 1
+        return ACT_TOGGLE_FULLSCREEN
     }
     if key == KEY_ESCAPE {
-        return 2
+        if p.show_files_popover || p.pinned_cluster.is_some() {
+            p.show_files_popover = false
+            p.pinned_cluster = .None
+            p.dirty = true
+            return ACT_NONE
+        }
+        return ACT_EXIT_FULLSCREEN
     }
-    0
+    ACT_NONE
 }
 
 pub fn Player.draw(mut p: Player) needs { Host } {
-    p.labels = render_frame(
+    let hits = render_frame(
         mut p.frame,
         p.plate,
         p.ds,
@@ -281,11 +499,21 @@ pub fn Player.draw(mut p: Player) needs { Host } {
             is_playing: p.playing,
             rate: p.rate,
             focus_cluster: p.focus_cluster,
+            pinned_cluster: p.pinned_cluster,
+            hover_file: p.hover_file,
             hover_x: p.hover_x,
             hover_y: p.hover_y,
             show_tip: p.show_tip,
+            show_files_popover: p.show_files_popover,
             hover_btn: p.hover_btn,
+            hover_sha: p.hover_sha,
+            hover_log: p.hover_log,
+            manual_ring_age: p.manual_ring_age,
         },
     )
+    p.labels = hits.labels
+    p.active_files = hits.active_files
+    p.sha_rect = hits.sha_rect
+    p.log_rect = hits.log_rect
     p.dirty = false
 }

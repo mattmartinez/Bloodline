@@ -63,6 +63,20 @@ pub struct LabelBox {
     pub h: f64
 }
 
+@derive(Copy)
+pub struct ActiveFileHit {
+    pub file_idx: u64
+    pub x: f64
+    pub y: f64
+}
+
+pub struct FrameHitData {
+    pub labels: Vec<LabelBox>
+    pub active_files: Vec<ActiveFileHit>
+    pub sha_rect: RectF
+    pub log_rect: RectF
+}
+
 pub struct UiMetrics {
     pub win_w: f64
     pub win_h: f64

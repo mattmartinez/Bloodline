@@ -8,6 +8,8 @@ pub const EV_MOUSE_DOWN: i32 = 4
 pub const EV_MOUSE_UP: i32 = 5
 pub const EV_MOUSE_LEAVE: i32 = 6
 pub const EV_KEY_DOWN: i32 = 7
+pub const EV_MOUSE_RIGHT_DOWN: i32 = 8
+pub const EV_MOUSE_WHEEL: i32 = 9
 
 pub const KEY_NONE: i32 = 0
 pub const KEY_SPACE: i32 = 1
@@ -65,4 +67,5 @@ extern service Host {
     fn now_ms() -> u64 = "bloodline_now_ms"
     fn sleep_ms(ms: u32) = "bloodline_sleep_ms"
     fn copy_bytes(mut dst: [u8], src: [u8]) = "bloodline_copy_bytes"
+    fn open_url(url: [u8]) -> i32 = "bloodline_open_url"
 }
