@@ -56,6 +56,7 @@ jobs:
       - name: Check, test, and lint
         run: |
           set -euo pipefail
+          blood pkg fetch
           blood check --all-errors
           blood test
           LINT_OUT=$(blood lint | grep -v '^\.blood/pkgs/' | grep -v '^git\.' || true)

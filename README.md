@@ -22,6 +22,7 @@ A warm white drop anchors a translucent ruby core at the center of the frame. Gl
 ## Build and test
 
 	export PATH="$HOME/.blood/bin:$PATH"
+	blood pkg fetch
 	blood check --all-errors
 	blood test
 	blood build --release -o ./bloodline

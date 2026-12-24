@@ -73,6 +73,7 @@ jobs:
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
+          blood pkg fetch
           blood check --all-errors
           blood test
           blood build --release -o ./bloodline
