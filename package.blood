@@ -33,8 +33,9 @@ Package {
         linux: Link {
             c_sources: ["host/host.c"]
             include_dirs: ["host"]
-            c_flags: ["-O2", "-I/usr/include/freetype2", "-I/usr/include/libpng16"]
+            c_flags: ["-O2", "-I/usr/local/include", "-I/usr/include/freetype2", "-I/usr/include/libpng16"]
             libs: ["SDL3", "freetype", "png16", "m"]
+            ld_flags: ["-L/usr/local/lib", "-Wl,-rpath,/usr/local/lib"]
         }
         macos: Link {
             c_sources: ["host/host.c"]

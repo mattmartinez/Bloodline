@@ -66,11 +66,34 @@ priv fn parse_cli(args: [str]) -> CliConfig {
     cfg
 }
 
-priv fn find_font_pair() -> (str, str) needs { std.sys.Fs } {
-    let candidates: [(str, str); 3] = [
+priv fn exe_directory() -> Option<str> needs { Host } {
+    let raw: Vec<u8> = Vec.with_capacity<u8>(1024u64)
+    for _ in 0u64..1024u64 { raw.push(0u8) }
+    let n = Host.exe_dir(mut raw.view_of_mut())
+    if n <= 0 { return .None }
+    let len = n.to_u64()
+    let slice: [u8] = raw.view_of()[0u64..len]
+    (try std.text.from_utf8_slice(slice)).ok()
+}
+
+priv fn find_font_pair() -> (str, str) needs { std.sys.Env, std.sys.Fs, Host } {
+    if std.sys.Env.var("BLOODLINE_ASSETS_DIR") is .Some(dir) {
+        let a = "${dir}/fonts/anton.ttf"
+        let b = "${dir}/fonts/openmono-kinky-400.ttf"
+        if (std.sys.Fs.exists(a) ?? false) && (std.sys.Fs.exists(b) ?? false) {
+            return (a, b)
+        }
+    }
+    if exe_directory() is .Some(dir) {
+        let a = "${dir}/assets/fonts/anton.ttf"
+        let b = "${dir}/assets/fonts/openmono-kinky-400.ttf"
+        if (std.sys.Fs.exists(a) ?? false) && (std.sys.Fs.exists(b) ?? false) {
+            return (a, b)
+        }
+    }
+    let candidates: [(str, str); 2] = [
         ("assets/fonts/anton.ttf", "assets/fonts/openmono-kinky-400.ttf"),
         ("./assets/fonts/anton.ttf", "./assets/fonts/openmono-kinky-400.ttf"),
-        ("/home/bluehelix/Work/Bloodline/assets/fonts/anton.ttf", "/home/bluehelix/Work/Bloodline/assets/fonts/openmono-kinky-400.ttf"),
     ]
     for pair in candidates {
         let ok0 = std.sys.Fs.exists(pair.0) ?? false
@@ -82,7 +105,7 @@ priv fn find_font_pair() -> (str, str) needs { std.sys.Fs } {
     ("assets/fonts/anton.ttf", "assets/fonts/openmono-kinky-400.ttf")
 }
 
-priv fn init_fonts() -> bool needs { std.sys.Fs, Host } {
+priv fn init_fonts() -> bool needs { std.sys.Env, std.sys.Fs, Host } {
     let (p0, p1) = find_font_pair()
     let b0 = std.bytes.of_str(p0)
     let b1 = std.bytes.of_str(p1)

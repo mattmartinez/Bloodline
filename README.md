@@ -26,6 +26,14 @@ A warm white drop anchors a translucent ruby core at the center of the frame. Gl
 	blood test
 	blood build --release -o ./bloodline
 
+### Prebuilt releases
+
+Tagged [GitHub Releases](https://github.com/mattmartinez/Bloodline/releases) publish `linux-x86_64`, `linux-arm64`, and `macos-arm64` tarballs with `SHA256SUMS.txt`. Each tarball includes the `bloodline` binary and the bundled Anton and OpenMono Kinky fonts under `assets/fonts/`.
+
+	mkdir -p ~/.local/share/bloodline ~/.local/bin
+	tar -xzf bloodline-v0.1.0-linux-x86_64.tar.gz --strip-components=1 -C ~/.local/share/bloodline
+	ln -sf ~/.local/share/bloodline/bloodline ~/.local/bin/bloodline
+
 ## Usage
 
 Launch the interactive desktop player with the built-in `anomalyco/blood` snapshot.

@@ -8,6 +8,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
 
 // Event kinds returned to Blood
 #define BL_EV_NONE        0
@@ -530,4 +535,27 @@ int32_t bloodline_open_url(const uint8_t *url, size_t len) {
     char buf[1024];
     copy_cstr(buf, sizeof(buf), url, len);
     return SDL_OpenURL(buf) ? 1 : 0;
+}
+
+int32_t bloodline_exe_dir(uint8_t *out, size_t cap) {
+    if (!out || cap == 0) return 0;
+    char raw[PATH_MAX];
+    raw[0] = '\0';
+#ifdef __APPLE__
+    uint32_t sz = (uint32_t)sizeof(raw);
+    if (_NSGetExecutablePath(raw, &sz) != 0) return 0;
+#else
+    ssize_t n = readlink("/proc/self/exe", raw, sizeof(raw) - 1);
+    if (n <= 0) return 0;
+    raw[n] = '\0';
+#endif
+    char resolved[PATH_MAX];
+    const char *p = realpath(raw, resolved) ? resolved : raw;
+    const char *slash = strrchr(p, '/');
+    if (!slash) return 0;
+    size_t dlen = (size_t)(slash - p);
+    if (dlen == 0) dlen = 1;
+    if (dlen > cap) dlen = cap;
+    memcpy(out, p, dlen);
+    return (int32_t)dlen;
 }
