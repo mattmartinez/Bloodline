@@ -36,8 +36,7 @@ jobs:
           cmake -S /tmp/SDL3-3.2.10 -B /tmp/sdl3-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_INSTALL_PREFIX=/usr/local \
-            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_AUDIO=OFF -DSDL_CAMERA=OFF \
-            -DSDL_JOYSTICK=OFF -DSDL_HAPTIC=OFF -DSDL_SENSOR=OFF -DSDL_HIDAPI=OFF
+            -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
           cmake --build /tmp/sdl3-build
           sudo cmake --install /tmp/sdl3-build
           sudo ldconfig
