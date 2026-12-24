@@ -2,6 +2,7 @@ Package {
     name: "bloodline"
     version: "0.1.0"
     entry: "bloodline.main"
+    caps: [.Env, .Fs, .Stdio]
     deps: [
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] },
     ]
