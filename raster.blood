@@ -180,6 +180,12 @@ pub struct HeartMask {
     pub r2: f64 = 0.0
 }
 
+pub fn HeartMask.hides(mask: HeartMask, x: f64, y: f64) -> bool {
+    let dx = x - mask.x
+    let dy = y - mask.y
+    mask.active && dx * dx + dy * dy < mask.r2
+}
+
 pub fn HeartMask.none() -> HeartMask {
     HeartMask {}
 }
@@ -276,7 +282,39 @@ pub fn Canvas.polyline_px(
     }
 }
 
-/// Draws a soft Gaussian shadow halo around a polyline (for glowing arteries) without double-blending seams.
+/// Signed distance from every pixel in a box to the nearest edge of a line.
+priv struct EdgeDistance {
+    x0: i32
+    y0: i32
+    x1: i32
+    y1: i32
+    px: Vec<f64>
+}
+
+priv fn EdgeDistance.add_segment(mut e: EdgeDistance, p0: Pt, p1: Pt, r0: f64, r1: f64, reach: f64) {
+    let vx = p1.x - p0.x
+    let vy = p1.y - p0.y
+    let l2 = vx * vx + vy * vy
+    let inv = if l2 > 1e-9 { 1.0 / l2 } else { 0.0 }
+    let sx0 = max_f64(e.x0.to_f64(), std.f64.floor(min_f64(p0.x, p1.x) - reach)).to_i64().to_i32()
+    let sx1 = min_f64(e.x1.to_f64(), std.f64.ceil(max_f64(p0.x, p1.x) + reach)).to_i64().to_i32()
+    let sy0 = max_f64(e.y0.to_f64(), std.f64.floor(min_f64(p0.y, p1.y) - reach)).to_i64().to_i32()
+    let sy1 = min_f64(e.y1.to_f64(), std.f64.ceil(max_f64(p0.y, p1.y) + reach)).to_i64().to_i32()
+    let stride = (e.x1 - e.x0 + 1).to_u64()
+    for y in sy0..(sy1 + 1) {
+        let wy = y.to_f64() + 0.5 - p0.y
+        let row = (y - e.y0).to_u64() * stride
+        for x in sx0..(sx1 + 1) {
+            let wx = x.to_f64() + 0.5 - p0.x
+            let t = clamp_f64((wx * vx + wy * vy) * inv, 0.0, 1.0)
+            let sd = hypot_f64(wx - vx * t, wy - vy * t) - (r0 + (r1 - r0) * t)
+            let o = row + (x - e.x0).to_u64()
+            if sd < e.px[o] { e.px[o] = sd }
+        }
+    }
+}
+
+/// Draws a soft Gaussian shadow halo around a polyline (for glowing arteries) without double-blending seams. `radii` holds the line's half-width at each point.
 pub fn Canvas.polyline_shadow_px(
     mut c: Canvas,
     pts: [Pt],
@@ -288,102 +326,39 @@ pub fn Canvas.polyline_shadow_px(
     a: f64,
     mask: HeartMask,
 ) {
-    let n = pts.len
-    if n < 2u64 || blur_px <= 0.5 || a <= 0.001 { return }
-    let min_xf = pts[0u64].x
-    let max_xf = pts[0u64].x
-    let min_yf = pts[0u64].y
-    let max_yf = pts[0u64].y
+    if pts.len < 2u64 || blur_px <= 0.5 || a <= 0.001 { return }
+    let lo = pts[0u64]
+    let hi = pts[0u64]
     let max_rad = 0.0
-    for i in 0u64..n {
-        let p = pts[i]
-        if p.x < min_xf { min_xf = p.x }
-        if p.x > max_xf { max_xf = p.x }
-        if p.y < min_yf { min_yf = p.y }
-        if p.y > max_yf { max_yf = p.y }
-        if i < radii.len && radii[i] > max_rad { max_rad = radii[i] }
+    for i in 0u64..pts.len {
+        lo = Pt { x: min_f64(lo.x, pts[i].x), y: min_f64(lo.y, pts[i].y) }
+        hi = Pt { x: max_f64(hi.x, pts[i].x), y: max_f64(hi.y, pts[i].y) }
+        max_rad = max_f64(max_rad, radii[i])
     }
-    let reach = max_rad + blur_px * 1.85
-    let ix0 = max_f64(0.0, std.f64.floor(min_xf - reach)).to_i64().to_i32()
-    let ix1 = min_f64((c.w - 1).to_f64(), std.f64.ceil(max_xf + reach)).to_i64().to_i32()
-    let iy0 = max_f64(0.0, std.f64.floor(min_yf - reach)).to_i64().to_i32()
-    let iy1 = min_f64((c.h - 1).to_f64(), std.f64.ceil(max_yf + reach)).to_i64().to_i32()
+    let fade = blur_px * 1.85
+    let reach = max_rad + fade
+    let near = EdgeDistance {
+        x0: max_f64(0.0, std.f64.floor(lo.x - reach)).to_i64().to_i32(),
+        y0: max_f64(0.0, std.f64.floor(lo.y - reach)).to_i64().to_i32(),
+        x1: min_f64((c.w - 1).to_f64(), std.f64.ceil(hi.x + reach)).to_i64().to_i32(),
+        y1: min_f64((c.h - 1).to_f64(), std.f64.ceil(hi.y + reach)).to_i64().to_i32(),
+        px: [],
+    }
+    if near.x1 < near.x0 || near.y1 < near.y0 { return }
+    for _ in 0u64..((near.x1 - near.x0 + 1).to_u64() * (near.y1 - near.y0 + 1).to_u64()) { near.px.push(1e9) }
+    for i in 0u64..(pts.len - 1u64) { near.add_segment(pts[i], pts[i + 1u64], radii[i], radii[i + 1u64], reach) }
+
     let sigma = blur_px * 0.55
     let inv_s2 = 1.0 / (sigma * sigma)
-
-    // Precompute segment vectors and local AABBs for tight inner loop
-    let seg_n = n - 1u64
-    let svx: Vec<f64> = Vec.with_capacity<f64>(seg_n)
-    let svy: Vec<f64> = Vec.with_capacity<f64>(seg_n)
-    let sinv: Vec<f64> = Vec.with_capacity<f64>(seg_n)
-    let smin_x: Vec<f64> = Vec.with_capacity<f64>(seg_n)
-    let smax_x: Vec<f64> = Vec.with_capacity<f64>(seg_n)
-    let smin_y: Vec<f64> = Vec.with_capacity<f64>(seg_n)
-    let smax_y: Vec<f64> = Vec.with_capacity<f64>(seg_n)
-    for i in 0u64..seg_n {
-        let p0 = pts[i]
-        let p1 = pts[i + 1u64]
-        let vx = p1.x - p0.x
-        let vy = p1.y - p0.y
-        let l2 = vx * vx + vy * vy
-        svx.push(vx)
-        svy.push(vy)
-        sinv.push(if l2 > 1e-9 { 1.0 / l2 } else { 0.0 })
-        smin_x.push(min_f64(p0.x, p1.x) - reach)
-        smax_x.push(max_f64(p0.x, p1.x) + reach)
-        smin_y.push(min_f64(p0.y, p1.y) - reach)
-        smax_y.push(max_f64(p0.y, p1.y) + reach)
-    }
-
-    let reach2 = reach * reach
-    let py = iy0
-    while py <= iy1 {
-        let fy = py.to_f64() + 0.5
-        let px = ix0
-        while px <= ix1 {
-            let fx = px.to_f64() + 0.5
-            if mask.active {
-                let hdx = fx - mask.x
-                let hdy = fy - mask.y
-                if hdx * hdx + hdy * hdy < mask.r2 {
-                    px += 1
-                    continue
-                }
-            }
-            let best_sd = 1e9
-            for i in 0u64..seg_n {
-                if fx < smin_x[i] || fx > smax_x[i] || fy < smin_y[i] || fy > smax_y[i] { continue }
-                let p0 = pts[i]
-                let wx = fx - p0.x
-                let wy = fy - p0.y
-                let t = clamp_f64((wx * svx[i] + wy * svy[i]) * sinv[i], 0.0, 1.0)
-                let dx = wx - svx[i] * t
-                let dy = wy - svy[i] * t
-                let d2 = dx * dx + dy * dy
-                if d2 < reach2 {
-                    let rad_t = if i + 1u64 < radii.len {
-                        radii[i] + (radii[i + 1u64] - radii[i]) * t
-                    } else {
-                        max_rad
-                    }
-                    let sd = std.f64.sqrt(d2) - rad_t
-                    if sd < best_sd { best_sd = sd }
-                }
-            }
-            if best_sd < blur_px * 1.85 {
-                let fall = if best_sd <= 0.0 {
-                    1.0
-                } else {
-                    std.f64.exp(-(best_sd * best_sd) * inv_s2)
-                }
-                let aa = a * fall
-                if aa > 0.002 {
-                    c.blend_px(px, py, r, g, b, aa)
-                }
-            }
-            px += 1
+    let o = 0u64
+    for y in near.y0..(near.y1 + 1) {
+        for x in near.x0..(near.x1 + 1) {
+            let sd = near.px[o]
+            o += 1u64
+            if sd >= fade || mask.hides(x.to_f64() + 0.5, y.to_f64() + 0.5) { continue }
+            let fall = if sd <= 0.0 { 1.0 } else { std.f64.exp(-(sd * sd) * inv_s2) }
+            if a * fall > 0.002 { c.blend_px(x, y, r, g, b, a * fall) }
         }
-        py += 1
     }
 }
 
@@ -743,6 +718,49 @@ pub fn pts_to_pix(m: UiMetrics, pts: [Pt]) -> Vec<Pt> {
     out
 }
 
+priv fn rim_dot_count(clusters: [Cluster]) -> u64 {
+    let root_files = clusters[clusters.len - 1u64].file_count
+    if root_files > 48u64 { 48u64 } else { root_files }
+}
+
+/// Scene position of one root file on the heart's rim.
+priv fn rim_dot(m: UiMetrics, i: u64, count: u64) -> Pt {
+    let ang = TAU * i.to_f64() / count.to_f64()
+    Pt { x: m.origin_x + 0.81 * m.heart_r * std.f64.cos(ang), y: m.origin_y + 0.81 * m.heart_r * std.f64.sin(ang) }
+}
+
+/// Gives every file in the history a dot in its folder, or on the heart's rim for a root file. Files share dots once a folder runs out.
+/// Files in folders without an artery get no dot.
+priv fn assign_file_points(ds: RepoDataset, m: UiMetrics, clusters: [Cluster], lookup: Map<str, u64>, mut rng: Rng) -> Map<str, FilePoint> {
+    let avail: Vec<Vec<u64>> = [[fi for fi in 0u64..cl.file_pts.len()] for cl in clusters]
+    let rim_dots = rim_dot_count(clusters)
+    let on_rim = 0u64
+    let shared = 0u64
+    let file_points = Map.new<str, FilePoint>()
+    for ev in ds.events {
+        for f in ev.files {
+            if file_points.contains(f) { continue }
+            let cidx = cluster_index(clusters, lookup, f)
+            let dots = clusters[cidx].file_pts.len()
+            if dots > 0u64 {
+                let pt_idx = if avail[cidx].is_empty() {
+                    shared += 1u64
+                    shared % dots
+                } else {
+                    let pick = std.f64.floor(rng.next() * avail[cidx].len().to_f64()).to_u64()
+                    avail[cidx].remove(pick) ?? 0u64
+                }
+                file_points.insert(f.clone(), clusters[cidx].file_pts[pt_idx].clone())
+            } else if rim_dots > 0u64 && !f.contains("/") {
+                let dot = rim_dot(m, on_rim % rim_dots, rim_dots)
+                on_rim += 1u64
+                file_points.insert(f.clone(), FilePoint { x: dot.x, y: dot.y, branch: [] })
+            }
+        }
+    }
+    file_points
+}
+
 /// Bakes the static circulatory system plate matching bloodline.html's paint() function.
 pub fn bake_plate(
     ds: RepoDataset,
@@ -1011,40 +1029,7 @@ pub fn bake_plate(
         plate.disk_px(cpix.x, cpix.y, 3.3 * unit, 255.0, 241.0, 223.0, 1.0)
     }
 
-    // Assign deterministic file points to every file referenced in commits
-    let avail: Vec<Vec<u64>> = Vec.with_capacity<Vec<u64>>(clusters.len())
-    for ci in 0u64..clusters.len() {
-        let ids: Vec<u64> = Vec.with_capacity<u64>(clusters[ci].file_pts.len())
-        for fi in 0u64..clusters[ci].file_pts.len() {
-            ids.push(fi)
-        }
-        avail.push(ids)
-    }
-    let file_points = Map.new<str, FilePoint>()
-    for ev in ds.events {
-        for f in ev.files {
-            if file_points.contains(f) { continue }
-            let dir = top_folder(f)
-            let cidx = lookup.lookup(dir) ?? non_root
-            if cidx < avail.len() && !avail[cidx].is_empty() {
-                let pick = std.f64.floor(rng.next() * avail[cidx].len().to_f64()).to_u64()
-                let safe_pick = if pick >= avail[cidx].len() { avail[cidx].len() - 1u64 } else { pick }
-                let pt_idx = avail[cidx][safe_pick]
-                // Splice preserving exact order (matches JS Array.splice)
-                let last = avail[cidx].len() - 1u64
-                let k = safe_pick
-                while k < last {
-                    avail[cidx][k] = avail[cidx][k + 1u64]
-                    k += 1u64
-                }
-                let _ = avail[cidx].pop() catch { std.NotFound {} => 0u64 }
-                let fp = clusters[cidx].file_pts[pt_idx]
-                file_points.insert(f.clone(), FilePoint { x: fp.x, y: fp.y, branch: fp.branch.clone() })
-            } else {
-                file_points.insert(f.clone(), FilePoint { x: origin.x, y: origin.y, branch: [] })
-            }
-        }
-    }
+    let file_points = assign_file_points(ds, m, clusters.view_of(), lookup, mut rng)
 
     // The repository core (Heart)
     plate.glow_px(op.x, op.y, 155.0 * unit, 246.0, 0.0, 24.0, 0.6)
@@ -1071,14 +1056,11 @@ pub fn bake_plate(
     }
 
     // Root file dots inside the ruby sphere rim
-    let root_files = if clusters.len() > 0u64 { clusters[clusters.len() - 1u64].file_count } else { 0u64 }
-    let capped_root = if root_files > 48u64 { 48u64 } else { root_files }
-    if capped_root > 0u64 {
-        for i in 0u64..capped_root {
-            let ang = TAU * i.to_f64() / capped_root.to_f64()
-            let rp = to_pix(m, origin.x + 0.81 * radius * std.f64.cos(ang), origin.y + 0.81 * radius * std.f64.sin(ang))
-            plate.disk_px(rp.x, rp.y, 1.8 * unit, 255.0, 177.0, 160.0, 1.0)
-        }
+    let rim_dots = rim_dot_count(clusters.view_of())
+    for i in 0u64..rim_dots {
+        let dot = rim_dot(m, i, rim_dots)
+        let rp = to_pix(m, dot.x, dot.y)
+        plate.disk_px(rp.x, rp.y, 1.8 * unit, 255.0, 177.0, 160.0, 1.0)
     }
 
     // Crisp warm-white ivory drop (#fff4e9) with crimson shadow glow (#ff3645)

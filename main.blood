@@ -1,13 +1,21 @@
 /// Bloodline: a Git repository seen as a living circulatory system, built in Blood.
 namespace bloodline
 
+priv const RESIZE_SETTLE_MS: u64 = 120u64
+
+/// A problem that stops Bloodline before it opens. Status 1 means the repository, and 2 means the command line.
+priv struct StartError {
+    message: str
+    status: u8
+}
+
 priv struct CliConfig {
     repo_path: Option<str> = .None
     render_path: Option<str> = .None
     width: f64 = 1280.0
     height: f64 = 816.0
     scale: f64 = 0.0
-    commit_one_based: u64 = 61u64
+    commit_one_based: Option<u64> = .None
     progress: f64 = 0.19
     paused: bool = false
     demo: bool = false
@@ -15,53 +23,61 @@ priv struct CliConfig {
 }
 
 priv fn usage_text() -> str {
-    "Bloodline - repository circulatory visualizer in Blood\n\nUsage:\n  bloodline [REPO_PATH] [OPTIONS]\n\nOptions:\n  --demo               Show the built-in anomalyco/blood 100-commit snapshot (default when no path is given)\n  --paused             Start paused instead of playing\n  --commit N           Start at 1-based commit index N (default: 61 for demo, latest for local repo)\n  --progress P         Initial pulse progress in [0.0, 1.0) (default: 0.19)\n  --width W            Logical window or render width in points (default: 1280)\n  --height H           Logical window or render height in points (default: 816)\n  --scale R            Backing pixel scale factor (default: display scale, or 2.0 for --render)\n  --render FILE.png    Render one frame headlessly to a PNG file and exit\n  -h, --help           Show this help\n\nControls:\n  Space                Play / Pause\n  Left / Right         Previous / Next commit\n  Click directory      Jump to next commit touching that directory\n  Drag waveform        Scrub through commit history\n  F / Escape           Toggle / Exit fullscreen\n"
+    "Bloodline - repository circulatory visualizer in Blood\n\nUsage:\n  bloodline [REPO_PATH] [OPTIONS]\n\nWithout REPO_PATH, Bloodline opens the repository in the current folder. Outside a repository it shows the demo.\n\nOptions:\n  --demo               Show the built-in anomalyco/blood 100-commit snapshot\n  --paused             Start paused instead of playing\n  --commit N           Start at 1-based commit index N (default: 61 for the demo, latest for a repository)\n  --progress P         Initial pulse progress from 0 to 0.999 (default: 0.19)\n  --width W            Logical window or render width in points (default: 1280)\n  --height H           Logical window or render height in points (default: 816)\n  --scale R            Backing pixel scale factor from 1 to 2.5 (default: display scale, or 2 for --render)\n  --render FILE.png    Render one frame headlessly to a PNG file and exit\n  -h, --help           Show this help\n\nControls:\n  Space                Play / Pause\n  Left / Right         Previous / Next commit\n  Click directory      Jump to next commit touching that directory\n  Drag waveform        Scrub through commit history\n  F / Escape           Toggle / Exit fullscreen\n"
 }
 
-priv fn parse_cli(args: [str]) -> CliConfig {
+priv fn value_of(option: str, next: Option<str>) -> str fails { StartError } {
+    let .Some(value) = next else { fail StartError { message: "${option} needs a value", status: 2u8 } }
+    if value.is_empty() || value.starts_with("--") || value == "-h" {
+        fail StartError { message: "${option} needs a value", status: 2u8 }
+    }
+    value.clone()
+}
+
+priv fn number_of(option: str, next: Option<str>, low: f64, high: f64) -> f64 fails { StartError } {
+    let value = value_of(option, next)?
+    let n = std.num.parse_f64(value) ?? low - 1.0
+    if n >= low && n <= high { return n }
+    fail StartError { message: "${option} needs a number from ${low} to ${high}, not \"${value}\"", status: 2u8 }
+}
+
+priv fn set_option(mut cfg: CliConfig, option: str, next: Option<str>) fails { StartError } {
+    match option {
+        "--render" => { cfg.render_path = .Some(value_of(option, next)?) }
+        "--width" => { cfg.width = number_of(option, next, 320.0, 8192.0)? }
+        "--height" => { cfg.height = number_of(option, next, 360.0, 8192.0)? }
+        "--scale" => { cfg.scale = number_of(option, next, 1.0, 2.5)? }
+        "--progress" => { cfg.progress = number_of(option, next, 0.0, 0.999)? }
+        "--commit" => {
+            let value = value_of(option, next)?
+            let n = std.num.parse_u64(value) ?? 0u64
+            if n == 0u64 { fail StartError { message: "--commit needs a whole number from 1, not \"${value}\"", status: 2u8 } }
+            cfg.commit_one_based = .Some(n)
+        }
+        _ => fail StartError { message: "unknown option ${option}", status: 2u8 }
+    }
+}
+
+priv fn parse_cli(args: [str]) -> CliConfig fails { StartError } {
     let cfg = CliConfig {}
-    let commit_set = false
     let i: u64 = 0u64
-    let n = args.len
-    while i < n {
+    while i < args.len {
         let a = args[i]
+        i += 1u64
         if a == "-h" || a == "--help" {
             cfg.help = true
         } else if a == "--demo" {
             cfg.demo = true
         } else if a == "--paused" {
             cfg.paused = true
-        } else if a == "--render" && i + 1u64 < n {
+        } else if a.starts_with("-") {
+            set_option(mut cfg, a, if i < args.len { .Some(args[i].clone()) } else { .None })?
             i += 1u64
-            cfg.render_path = .Some(args[i].clone())
-        } else if a == "--width" && i + 1u64 < n {
-            i += 1u64
-            let v = std.num.parse_f64(args[i]) ?? 1280.0
-            if v >= 320.0 { cfg.width = v }
-        } else if a == "--height" && i + 1u64 < n {
-            i += 1u64
-            let v = std.num.parse_f64(args[i]) ?? 816.0
-            if v >= 360.0 { cfg.height = v }
-        } else if a == "--scale" && i + 1u64 < n {
-            i += 1u64
-            let v = std.num.parse_f64(args[i]) ?? 2.0
-            if v >= 1.0 { cfg.scale = v }
-        } else if a == "--commit" && i + 1u64 < n {
-            i += 1u64
-            let v = std.num.parse_u64(args[i]) ?? 61u64
-            if v >= 1u64 { cfg.commit_one_based = v; commit_set = true }
-        } else if a == "--progress" && i + 1u64 < n {
-            i += 1u64
-            let v = std.num.parse_f64(args[i]) ?? 0.19
-            cfg.progress = clamp_f64(v, 0.0, 0.999)
-        } else if !a.starts_with("-") && cfg.repo_path.is_none() {
+        } else if cfg.repo_path is .Some(first) {
+            fail StartError { message: "expected one repository path, not both \"${first}\" and \"${a}\"", status: 2u8 }
+        } else {
             cfg.repo_path = .Some(a.clone())
         }
-        i += 1u64
-    }
-    if !commit_set && cfg.repo_path.is_some() && !cfg.demo {
-        // For local repositories, default to a rich mid-history commit (or latest if short)
-        cfg.commit_one_based = 0u64
     }
     cfg
 }
@@ -75,6 +91,21 @@ priv fn exe_directory() -> Option<str> needs { Host } {
     let slice: [u8] = raw.view_of()[0u64..len]
     (try std.text.from_utf8_slice(slice)).ok()
 }
+
+/// System fonts for characters the bundled fonts lack, in the places Arch, Debian, Fedora, and macOS keep them.
+priv const FALLBACK_FONTS: [str; 11] = [
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
+    "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/liberation-mono-fonts/LiberationMono-Regular.ttf",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/google-noto-sans-cjk-vf-fonts/NotoSansCJK-VF.ttc",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+]
 
 priv fn find_font_pair() -> (str, str) needs { std.sys.Env, std.sys.Fs, Host } {
     if std.sys.Env.var("BLOODLINE_ASSETS_DIR") is .Some(dir) {
@@ -109,31 +140,42 @@ priv fn init_fonts() -> bool needs { std.sys.Env, std.sys.Fs, Host } {
     let (p0, p1) = find_font_pair()
     let b0 = std.bytes.of_str(p0)
     let b1 = std.bytes.of_str(p1)
-    Host.font_init(b0.view_of(), b1.view_of()) == 1
+    if Host.font_init(b0.view_of(), b1.view_of()) != 1 { return false }
+    for path in FALLBACK_FONTS { Host.font_add_fallback(std.bytes.of_str(path).view_of()) }
+    true
 }
 
-priv fn load_dataset(cfg: CliConfig) -> RepoDataset needs { std.sys.Fs, std.sys.Stdio } {
-    if cfg.demo || cfg.repo_path.is_none() {
-        return demo_dataset()
-    }
-    if cfg.repo_path is .Some(path) {
-        let loaded_opt = (try load_git_repo(path)).ok()
-        let .Some(loaded) = loaded_opt else {
-            std.sys.Stdio.eprintln("bloodline: failed to read git repo at ${path}, falling back to demo snapshot")
+priv fn load_dataset(cfg: CliConfig) -> RepoDataset needs { std.sys.Fs, std.sys.Stdio } fails { StartError } {
+    if cfg.demo { return demo_dataset() }
+    let path = cfg.repo_path ?? "."
+    let ds = try { load_git_repo(path)? } catch {
+        git.Error.NotARepo if cfg.repo_path.is_none() => {
+            std.sys.Stdio.eprintln("bloodline: this folder is not in a Git repository, showing the demo")
             return demo_dataset()
         }
-        if loaded.events.is_empty() {
-            std.sys.Stdio.eprintln("bloodline: no commits found in ${path}, falling back to demo snapshot")
-            return demo_dataset()
-        }
-        return loaded
+        git.Error.NotARepo => fail StartError { message: "${path} is not in a Git repository", status: 1u8 }
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, path: missing } => fail StartError { message: "${missing} does not exist", status: 1u8 }
+        std.sys.IoError { path: blocked, .. } => fail StartError { message: "cannot read ${blocked}", status: 1u8 }
+        e => fail StartError { message: "cannot read the Git repository at ${path} (${e})", status: 1u8 }
     }
-    demo_dataset()
+    if ds.events.is_empty() { fail StartError { message: "${path} has no commits yet", status: 1u8 } }
+    ds
 }
 
-priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
+priv fn start_index(cfg: CliConfig, ds: RepoDataset) -> u64 fails { StartError } {
+    let n = ds.events.len()
+    if cfg.commit_one_based is .Some(wanted) {
+        if wanted == 0u64 || wanted > n {
+            fail StartError { message: "--commit needs a whole number from 1 to ${n}, not \"${wanted}\"", status: 2u8 }
+        }
+        return wanted - 1u64
+    }
+    if ds.is_demo && n >= 61u64 { 60u64 } else { n - 1u64 }
+}
+
+priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } fails { StartError } {
     let args = std.os.args()
-    let cfg = parse_cli(args.view_of())
+    let cfg = parse_cli(args.view_of())?
     if cfg.help {
         try {
             std.sys.Stdio.write_out(usage_text())?
@@ -149,15 +191,8 @@ priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
     }
     defer Host.font_shutdown()
 
-    let ds = load_dataset(cfg)
-    let n = ds.events.len()
-    let start_idx: u64 = if cfg.commit_one_based == 0u64 {
-        if n > 0u64 { n - 1u64 } else { 0u64 }
-    } else if cfg.commit_one_based - 1u64 >= n {
-        if n > 0u64 { n - 1u64 } else { 0u64 }
-    } else {
-        cfg.commit_one_based - 1u64
-    }
+    let ds = load_dataset(cfg)?
+    let start_idx = start_index(cfg, ds)?
 
     // Headless PNG export mode (--render out.png)
     if cfg.render_path is .Some(out_png) {
@@ -190,6 +225,7 @@ priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
     let ev_buf: Vec<i32> = [0, 0, 0, 0]
     let running = true
     let last_ms = Host.now_ms()
+    let rebuild_at: Option<u64> = .None
 
     while running {
         while Host.win_poll(mut ev_buf.view_of_mut()) == 1 {
@@ -197,10 +233,10 @@ priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
             if kind == EV_QUIT {
                 running = false
             } else if kind == EV_RESIZE {
-                let nw = ev_buf[1u64].to_f64()
-                let nh = ev_buf[2u64].to_f64()
-                let nsc = if cfg.scale >= 1.0 { cfg.scale } else { Host.win_scale() }
-                player.resize(nw, nh, nsc)
+                // Stretch the current picture until the size settles, because a rebuild can take half a second
+                wh = [ev_buf[1u64], ev_buf[2u64]]
+                rebuild_at = .Some(Host.now_ms() + RESIZE_SETTLE_MS)
+                player.dirty = true
             } else if kind == EV_MOUSE_MOVE {
                 let cur = player.on_mouse_move(ev_buf[1u64].to_f64(), ev_buf[2u64].to_f64())
                 Host.win_set_cursor(cur)
@@ -231,6 +267,11 @@ priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
             }
         }
         if !running { break }
+        if rebuild_at is .Some(at) && Host.now_ms() >= at {
+            rebuild_at = .None
+            let nsc = if cfg.scale >= 1.0 { cfg.scale } else { Host.win_scale() }
+            player.resize(wh[0u64].to_f64(), wh[1u64].to_f64(), nsc)
+        }
 
         let now_ms = Host.now_ms()
         let elapsed_ms = if now_ms >= last_ms { now_ms - last_ms } else { 0u64 }
@@ -253,6 +294,11 @@ priv fn run_app() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Host } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, Host } {
-        run_app()
+        try { run_app()? } catch {
+            StartError { message, status } => {
+                std.sys.Stdio.eprintln("bloodline: ${message}")
+                status
+            }
+        }
     }
 }

@@ -1,0 +1,181 @@
+/// Tests for the Git repository loader against repositories made by the real `git` command.
+namespace bloodline
+
+priv fn git(dir: str, words: Vec<str>) needs { std.test.Asserts, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for w in words { std.sys.arg(mut cmd, w) }
+    let path = std.sys.Env.var("PATH") ?? "/usr/bin:/bin"
+    cmd.env = .Some([
+        "PATH=${path}",
+        "GIT_CONFIG_NOSYSTEM=1",
+        "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_AUTHOR_NAME=Ada",
+        "GIT_AUTHOR_EMAIL=ada@old.example",
+        "GIT_COMMITTER_NAME=Ada",
+        "GIT_COMMITTER_EMAIL=ada@old.example",
+    ])
+    let out = std.sys.Process.run_status(cmd)?
+    std.test.assert_eq("git ${words[0u64]}: ${out.stderr}", out.status is .Code(0u8), true)
+}
+
+priv fn write_file(dir: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = std.path.join(dir, name)
+    std.sys.Fs.make_dir_all(std.path.parent(path) catch { std.NotFound {} => dir.clone() })?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn commit_all(dir: str, subject: str) needs { std.test.Asserts, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    git(dir, ["add", "-A"])?
+    git(dir, ["commit", "-q", "--allow-empty", "-m", subject.clone()])?
+}
+
+test "an empty commit touches no files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline-empty")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        git(dir, ["init", "-q", "-b", "main"])?
+        write_file(dir, "src/a.blood", "a")?
+        write_file(dir, "README.md", "a")?
+        commit_all(dir, "first")?
+        commit_all(dir, "trigger CI")?
+        write_file(dir, "src/a.blood", "b")?
+        commit_all(dir, "change")?
+        let ds = load_git_repo(dir)?
+        assert ds.events.len() == 3u64
+        assert ds.events[0u64].files == ["README.md", "src/a.blood"]
+        assert ds.events[1u64].files.is_empty()
+        assert ds.events[2u64].files == ["src/a.blood"]
+    }
+}
+
+test "the oldest commit of a shallow clone touches no files" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline-shallow")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let src = tmp.join("src")?
+        std.sys.Fs.make_dir_all(src)?
+        git(src, ["init", "-q", "-b", "main"])?
+        for i in 0u64..4u64 {
+            write_file(src, "lib/${i}.blood", "x")?
+            commit_all(src, "commit ${i}")?
+        }
+        git(tmp.path(), ["clone", "-q", "--depth", "2", "file://${src}", "copy"])?
+        let ds = load_git_repo(tmp.join("copy")?)?
+        assert ds.events.len() == 2u64
+        assert ds.events[0u64].files.is_empty()
+        assert ds.events[1u64].files == ["lib/3.blood"]
+        assert ds.commit_url == ""
+    }
+}
+
+test "a missing folder inside a repository is an error, not the repository around it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline-typo")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        git(dir, ["init", "-q", "-b", "main"])?
+        write_file(dir, "src/a.blood", "a")?
+        commit_all(dir, "first")?
+        assert load_git_repo(tmp.join("src")?)?.events.len() == 1u64
+        let missing = try { load_git_repo(tmp.join("scr")?)?; false } catch {
+            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => true
+            _ => ?
+        }
+        assert missing
+    }
+}
+
+test "a bare repository opens by its own path, even inside another repository" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline-bare")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        git(dir, ["init", "-q", "-b", "main"])?
+        write_file(dir, ".mailmap", "Ada Lovelace <ada@old.example>\n")?
+        commit_all(dir, "first")?
+        git(dir, ["clone", "-q", "--bare", ".", "app.git"])?
+        git(tmp.join("app.git")?, ["remote", "remove", "origin"])?
+        commit_all(dir, "only outside")?
+        let ds = load_git_repo(tmp.join("app.git")?)?
+        assert ds.repo == "app"
+        assert ds.events.len() == 1u64
+        assert ds.events[0u64].author == "Ada Lovelace"
+        assert load_git_repo(tmp.join(".git")?)?.events.len() == 2u64
+    }
+}
+
+test "a folder that holds only submodules keeps its artery" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline-submodule")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        git(dir, ["init", "-q", "-b", "main"])?
+        git(dir, ["update-index", "--add", "--cacheinfo", "160000,1111111111111111111111111111111111111111,third_party/fmt"])?
+        git(dir, ["commit", "-q", "-m", "add fmt"])?
+        let ds = load_git_repo(dir)?
+        assert ds.events[0u64].files == ["third_party/fmt"]
+        let (_, lookup) = build_clusters(ds, false)
+        assert lookup.contains("third_party")
+    }
+}
+
+test "authors follow the mailmap and commit links use the full hash" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline-people")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        git(dir, ["init", "-q", "-b", "main"])?
+        git(dir, ["remote", "add", "origin", "git@gitlab.com:group/team/app.git"])?
+        write_file(dir, ".mailmap", "Ada Lovelace <ada@new.example> <ADA@old.example>\n")?
+        commit_all(dir, "first")?
+        let ds = load_git_repo(dir)?
+        assert ds.owner == "team"
+        assert ds.repo == "app"
+        assert ds.commit_url == "https://gitlab.com/group/team/app/commit/"
+        assert ds.events[0u64].author == "Ada Lovelace"
+        assert ds.events[0u64].email == "ada@new.example"
+        assert ds.events[0u64].full_sha.len() == 40u64
+        assert ds.events[0u64].full_sha.starts_with(ds.events[0u64].sha)
+    }
+}
+
+priv fn commit_page(url: str) -> str {
+    let .Some(r) = parse_remote(url) else { return "none" }
+    r.commit_url
+}
+
+test "commit links go to the host of the remote" {
+    assert commit_page("https://github.com/o/r.git") == "https://github.com/o/r/commit/"
+    assert commit_page("git@github.com:o/r.git") == "https://github.com/o/r/commit/"
+    assert commit_page("ssh://git@codeberg.org:2222/o/r/") == "https://codeberg.org/o/r/commit/"
+    assert commit_page("http://git.lan:3000/o/r") == "http://git.lan:3000/o/r/commit/"
+    assert commit_page("git@bitbucket.org:o/r.git") == "https://bitbucket.org/o/r/commits/"
+    assert commit_page("https://user:secret@github.com/o/r.git") == "https://github.com/o/r/commit/"
+    assert commit_page("git@github.com-work:o/r.git") == "https://github.com/o/r/commit/"
+    assert commit_page("ssh://git@ssh.github.com:443/o/r.git") == "https://github.com/o/r/commit/"
+    assert commit_page("git@ssh.gitlab.gnome.org:GNOME/gtk.git") == "https://gitlab.gnome.org/GNOME/gtk/commit/"
+}
+
+test "remotes without a web page get no commit link" {
+    assert commit_page("git@work-alias:o/r.git") == ""
+    assert commit_page("pi@raspberrypi.local:repos/app.git") == ""
+    assert commit_page("git@192.168.1.5:o/r.git") == ""
+    assert commit_page("git@git.example.org:/srv/git/app.git") == ""
+    assert commit_page("git://git.example.org/pub/app.git") == ""
+    assert commit_page("file:///srv/git/r.git") == ""
+    assert commit_page("/srv/git/r.git") == "none"
+    assert commit_page("../r") == "none"
+}
+
+test "mailmap lines add up, and a line that also matches the name replaces them" {
+    let text = "# people\nAda <ada@x>\n<ada@new> <ada@x>\nGrace Hopper <grace@x> <shared@x>\nLinus <linus@x> Root <shared@x>\n<shared@y> <shared@x>\nNo Close <bob@x\n"
+    let aliases = parse_mailmap(text)
+    assert aliases.len() == 5u64
+    assert canonical_person(aliases.view_of(), "countess", "Ada@X") == ("Ada", "ada@new")
+    assert canonical_person(aliases.view_of(), "g", "shared@x") == ("Grace Hopper", "shared@y")
+    assert canonical_person(aliases.view_of(), "root", "shared@x") == ("Linus", "linus@x")
+    assert canonical_person(aliases.view_of(), "Bob", "bob@x") == ("Bob", "bob@x")
+}

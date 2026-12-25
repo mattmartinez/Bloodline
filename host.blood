@@ -35,6 +35,7 @@ pub const YMODE_BASELINE: i32 = 2
 
 extern service Host {
     fn font_init(anton_path: [u8], mono_path: [u8]) -> i32 = "bloodline_font_init"
+    fn font_add_fallback(path: [u8]) = "bloodline_font_add_fallback"
     fn font_shutdown() = "bloodline_font_shutdown"
     fn font_measure(face_id: i32, size_px: f64, letter_spacing: f64, text: [u8]) -> f64 = "bloodline_font_measure"
     fn font_draw(

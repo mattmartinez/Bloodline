@@ -4,46 +4,140 @@ namespace bloodline
 priv const MAX_REPO_COMMITS: u64 = 100u64
 priv const MAX_TREE_DEPTH: u64 = 24u64
 
-priv fn parse_remote_owner_repo(config_text: str) -> Option<(str, str)> {
-    let lines = config_text.lines()
+/// A remote repository, read from its URL.
+pub struct Remote {
+    pub owner: str
+    pub repo: str
+    /// Start of a commit's web address, or empty when the remote has no web page.
+    pub commit_url: str
+}
+
+priv fn without_suffix(s: str, suffix: str) -> str {
+    if s.ends_with(suffix) { s[0u64..(s.len() - suffix.len())].clone() } else { s.clone() }
+}
+
+priv fn is_ascii_letters(s: str) -> bool {
+    if s.len() < 2u64 { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let lower = b >= 97u8 && b <= 122u8
+        let upper = b >= 65u8 && b <= 90u8
+        if !lower && !upper { return false }
+    }
+    true
+}
+
+priv fn ssh_web_host(raw_host: str) -> str {
+    let host = raw_host.split(":")[0u64].clone()
+    if host.starts_with("ssh.") { host = host[4u64..host.len()].clone() }
+    let labels = host.split(".")
+    if labels.len() < 2u64 { return "" }
+    let last = labels.len() - 1u64
+    let tld = labels[last].clone()
+    if tld.contains("-") && !tld.starts_with("xn--") {
+        tld = tld.split("-")[0u64].clone()
+        labels[last] = tld.clone()
+    }
+    let low_tld = std.text.ascii_lower_str(tld)
+    let ok_tld = is_ascii_letters(low_tld) || low_tld.starts_with("xn--")
+    if !ok_tld || low_tld == "local" || low_tld == "lan" || low_tld == "internal" || low_tld == "home" {
+        return ""
+    }
+    std.text.join(labels, ".")
+}
+
+/// Reads a URL such as `https://host/owner/repo.git`, `ssh://git@host/owner/repo`, or `git@host:owner/repo.git`.
+/// Returns nothing for a local path. The commit address never includes a user name, a password, or an SSH port.
+pub fn parse_remote(url: str) -> Option<Remote> {
+    let text = without_suffix(without_suffix(url.trim(), "/"), ".git")
+    let parts = text.split("://")
+    let is_url = parts.len() == 2u64
+    let scheme = if is_url { std.text.ascii_lower_str(parts[0u64]) } else { "ssh" }
+    let address = if is_url { parts[1u64].clone() } else { text }
+    let cut = address.find(if is_url { "/" } else { ":" }) catch { std.NotFound {} => return .None }
+    let authority = address[0u64..cut].clone().split("@")
+    let raw_path = address[(cut + 1u64)..address.len()].clone()
+    let folders = [f.clone() for f in raw_path.split("/") if !f.is_empty()]
+    let n = folders.len()
+    if n < 2u64 { return .None }
+
+    let raw_host = authority[authority.len() - 1u64].clone()
+    let host = if scheme == "http" || scheme == "https" {
+        raw_host
+    } else if scheme == "ssh" && (is_url || !raw_path.starts_with("/")) {
+        ssh_web_host(raw_host)
+    } else {
+        ""
+    }
+    let commit_url = if !host.is_empty() {
+        let page = if std.text.ascii_lower_str(host) == "bitbucket.org" { "commits" } else { "commit" }
+        "${if scheme == "http" { "http" } else { "https" }}://${host}/${std.text.join(folders, "/")}/${page}/"
+    } else {
+        ""
+    }
+    .Some(Remote { owner: folders[n - 2u64].clone(), repo: folders[n - 1u64].clone(), commit_url })
+}
+
+priv fn origin_url(config_text: str) -> Option<str> {
     let in_origin = false
-    for line in lines {
+    for line in config_text.lines() {
         let t = line.trim()
         if t.starts_with("[") {
             in_origin = t.contains("\"origin\"")
-            continue
-        }
-        if in_origin && t.starts_with("url") {
+        } else if in_origin && t.starts_with("url") {
             let eq = t.find("=") catch { std.NotFound {} => continue }
-            let raw = t[(eq + 1u64)..t.len()].trim()
-            let clean: str = if raw.ends_with(".git") {
-                let c: str = raw[0u64..(raw.len() - 4u64)]
-                c.clone()
-            } else {
-                raw.clone()
-            }
-            // Strip scheme or git@host:
-            let tail: str = if clean.contains("://") {
-                let s = clean.find("://") catch { std.NotFound {} => 0u64 }
-                let after: view str = clean[(s + 3u64)..clean.len()]
-                let slash = after.find("/") catch { std.NotFound {} => continue }
-                let t2: str = after[(slash + 1u64)..after.len()]
-                t2.clone()
-            } else if clean.contains(":") {
-                let c = clean.find(":") catch { std.NotFound {} => continue }
-                let t2: str = clean[(c + 1u64)..clean.len()]
-                t2.clone()
-            } else {
-                continue
-            }
-            let parts = tail.split("/")
-            if parts.len() >= 2u64 {
-                let n = parts.len()
-                return .Some((parts[n - 2u64].clone(), parts[n - 1u64].clone()))
-            }
+            return .Some(t[(eq + 1u64)..t.len()].trim())
         }
     }
     .None
+}
+
+/// One `.mailmap` line. It applies to `old_email`, and only to `old_name` when the line gives one.
+pub struct MailAlias {
+    pub name: str
+    pub email: str
+    pub old_name: str
+    pub old_email: str
+}
+
+pub fn parse_mailmap(text: str) -> Vec<MailAlias> {
+    let out: Vec<MailAlias> = []
+    for line in text.lines() {
+        let parts = line.split("<")
+        if parts.len() < 2u64 || line.trim().starts_with("#") { continue }
+        let name = parts[0u64].trim()
+        let first = parts[1u64].split(">")
+        if first.len() < 2u64 { continue }
+        if parts.len() == 2u64 {
+            out.push(MailAlias { name, email: "", old_name: "", old_email: first[0u64].trim() })
+        } else {
+            out.push(MailAlias { name, email: first[0u64].trim(), old_name: first[1u64].trim(), old_email: parts[2u64].split(">")[0u64].trim() })
+        }
+    }
+    out
+}
+
+priv fn same_text(a: str, b: str) -> bool {
+    std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)
+}
+
+/// The name and email that `.mailmap` gives this person. As in Git, later lines add to earlier ones, and a line that also matches the name replaces them.
+pub fn canonical_person(aliases: [MailAlias], name: str, email: str) -> (str, str) {
+    let new_name = name.clone()
+    let new_email = email.clone()
+    let matched_name = false
+    for a in aliases {
+        let by_name = !a.old_name.is_empty()
+        if !same_text(a.old_email, email) || (by_name && !same_text(a.old_name, name)) || (matched_name && !by_name) { continue }
+        if by_name {
+            matched_name = true
+            new_name = name.clone()
+            new_email = email.clone()
+        }
+        if !a.name.is_empty() { new_name = a.name.clone() }
+        if !a.email.is_empty() { new_email = a.email.clone() }
+    }
+    (new_name, new_email)
 }
 
 priv fn basename_of(path: str) -> str {
@@ -89,7 +183,7 @@ priv fn count_tree_files(
                 "${prefix}/${entry.name}"
             }
             count_tree_files(mut store, entry.oid, next_prefix, depth + 1u64, mut map)
-        } else if entry.is_file() || entry.is_symlink() {
+        } else if entry.is_file() || entry.is_symlink() || entry.is_gitlink() {
             file_hits += 1u64
         }
     }
@@ -99,9 +193,54 @@ priv fn count_tree_files(
     }
 }
 
+/// Paths that differ from the first parent. A shallow clone leaves out the parents of its oldest commits, so those return no paths.
+priv fn changed_files(mut store: git.object.Store, commit: git.object.Commit) -> Vec<str> needs { std.sys.Fs } {
+    let before: Option<git.Oid> = .None
+    if !commit.parents.is_empty() {
+        let .Some(parent) = (try store.read_commit(commit.parents[0u64])).ok() else { return [] }
+        before = .Some(parent.tree)
+    }
+    let diffs = (try git.diff.diff_trees(mut store, before, .Some(commit.tree), git.diff.TreeDiffOptions.default())).ok()
+    let .Some(found) = diffs else { return [] }
+    [d.path.clone() for d in found]
+}
+
+priv fn open_repo(start_path: str) -> git.Repo needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    // Discovery walks up from a missing path too, which would open the repository around a typo.
+    let _ = std.sys.Fs.stat(start_path)?
+    try { git.open_bare(start_path)? } catch {
+        git.Error.NotARepo => git.discover(start_path)?
+        _ => ?
+    }
+}
+
+priv fn fallback_repo_name(repo: git.Repo) -> str {
+    let name = if repo.bare {
+        let base = without_suffix(basename_of(repo.git_dir), ".git")
+        if base.is_empty() {
+            basename_of((try std.path.parent(repo.git_dir)).ok().unwrap_or(""))
+        } else {
+            base
+        }
+    } else {
+        basename_of(repo.root)
+    }
+    if name.is_empty() { "repo" } else { name }
+}
+
+priv fn read_mailmap(repo: git.Repo, mut store: git.object.Store, tree_oid: git.Oid) -> str needs { std.sys.Fs } {
+    if !repo.bare {
+        return (try std.sys.Fs.read_text("${repo.root}/.mailmap")).ok().unwrap_or("")
+    }
+    let .Some(ent) = (try store.read_tree_path(tree_oid, ".mailmap")).ok() else { return "" }
+    if !ent.is_file() { return "" }
+    let .Some(blob) = (try store.read_blob(ent.oid)).ok() else { return "" }
+    (try std.text.from_utf8_slice(blob.view_of())).ok().unwrap_or("")
+}
+
 /// Loads up to 100 latest commits and tracked directory file counts from a local Git repository.
-pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails { git.index.Error, git.Error, std.sys.IoError } {
-    let repo = git.index.resolve(start_path)?
+pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let repo = open_repo(start_path)?
     let store = git.object.Store.open(repo)?
 
     // Resolve branch name from HEAD
@@ -120,14 +259,14 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
 
     // Owner / repo name from .git/config remote origin, falling back to directory name
     let owner = "local"
-    let repo_name = basename_of(repo.root)
-    if repo_name.is_empty() { repo_name = "repo" }
-    let cfg_path = "${repo.common_dir}/config"
-    let cfg_opt = (try std.sys.Fs.read_text(cfg_path)).ok()
-    if cfg_opt is .Some(cfg_text) {
-        if parse_remote_owner_repo(cfg_text) is .Some(pair) {
-            owner = pair.0
-            repo_name = pair.1
+    let repo_name = fallback_repo_name(repo)
+    let commit_url = ""
+    let config = (try std.sys.Fs.read_text("${repo.common_dir}/config")).ok().unwrap_or("")
+    if origin_url(config) is .Some(url) {
+        if parse_remote(url) is .Some(remote) {
+            owner = remote.owner.clone()
+            repo_name = remote.repo.clone()
+            commit_url = remote.commit_url.clone()
         }
     }
 
@@ -141,6 +280,7 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
             is_demo: false,
             events: [],
             counts: [],
+            commit_url,
         }
     }
 
@@ -154,6 +294,9 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
     let walk = git.rev.Walk.new(opts)
     walk.push(head_oid)
     let entries = walk.walk(mut store)?
+
+    let mailmap = if !entries.is_empty() { read_mailmap(repo, mut store, entries[0u64].commit.tree) } else { "" }
+    let aliases = parse_mailmap(mailmap)
 
     // Count files in HEAD tree
     let count_map = Map.new<str, u64>()
@@ -173,34 +316,20 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
     for step in 0u64..n {
         let idx = n - 1u64 - step
         let ent = entries[idx]
-        let parent_tree: Option<git.Oid> = if !ent.commit.parents.is_empty() {
-            let p_oid = ent.commit.parents[0u64]
-            let p_opt = (try store.read_commit(p_oid)).ok()
-            match p_opt {
-                .Some(p_commit) if p_commit.tree != ent.commit.tree => .Some(p_commit.tree)
-                _ => .None
-            }
-        } else {
-            .None
-        }
-        let diffs_opt = (try git.diff.diff_trees(mut store, parent_tree, .Some(ent.commit.tree), git.diff.TreeDiffOptions.default())).ok()
-        let files: Vec<str> = []
-        if diffs_opt is .Some(diffs) {
-            for d in diffs {
-                files.push(d.path.clone())
-            }
-        }
         let (date_lbl, time_lbl) = format_utc_timestamp(ent.commit.author.timestamp)
         latest_date = date_lbl.clone()
-        let author = if ent.commit.author.name.is_empty() { "unknown" } else { ent.commit.author.name.clone() }
+        let (name, email) = canonical_person(aliases.view_of(), ent.commit.author.name, ent.commit.author.email)
+        let author = if name.is_empty() { "unknown" } else { name }
         let subj = if ent.commit.summary.is_empty() { "(no message)" } else { ent.commit.summary.clone() }
         events.push(CommitEvent {
             sha: ent.oid.short_hex(7u64),
+            full_sha: ent.oid.to_hex(),
             author,
+            email,
             time_utc: time_lbl,
             date_label: date_lbl,
             subject: subj,
-            files,
+            files: changed_files(mut store, ent.commit),
         })
     }
 
@@ -212,5 +341,6 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
         is_demo: false,
         events,
         counts,
+        commit_url,
     }
 }

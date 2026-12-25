@@ -1,6 +1,7 @@
 #include <SDL3/SDL.h>
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_MULTIPLE_MASTERS_H
 #include <png.h>
 #include <math.h>
 #include <stdbool.h>
@@ -42,6 +43,7 @@
 // Font face slots
 #define BL_FACE_TITLE 0
 #define BL_FACE_MONO  1
+#define BL_FACE_CAP   8 // the rest hold fallback fonts
 
 typedef struct {
     SDL_Window   *win;
@@ -75,9 +77,9 @@ typedef struct {
 
 typedef struct {
     FT_Library ft;
-    FT_Face    faces[2];
-    bool       loaded[2];
-    int        cur_size_q[2];
+    FT_Face    faces[BL_FACE_CAP];
+    bool       loaded[BL_FACE_CAP];
+    int        cur_size_q[BL_FACE_CAP];
     BlGlyph    cache[GLYPH_CACHE_CAP];
     bool       inited;
 } BlFonts;
@@ -113,8 +115,19 @@ static uint32_t decode_utf8(const uint8_t *s, size_t len, size_t *pos) {
     return '?';
 }
 
+// Characters that only join, direct, or restyle their neighbors.
+static bool is_invisible(uint32_t cp) {
+    return (cp >= 0x200B && cp <= 0x200F) || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0000 && cp <= 0xE007F);
+}
+
+static bool is_emoji(uint32_t cp) {
+    return (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2300 && cp <= 0x23FF) || (cp >= 0x2600 && cp <= 0x27BF) ||
+           (cp >= 0x2B00 && cp <= 0x2BFF) || cp == 0x20E3;
+}
+
 static const BlGlyph *get_glyph(int face_id, float size_px, uint32_t cp) {
     if (!g_fonts.inited || face_id < 0 || face_id > 1 || !g_fonts.loaded[face_id]) return NULL;
+    if (is_invisible(cp)) return NULL;
     int size_q = (int)lroundf(size_px * 4.0f);
     if (size_q < 4) size_q = 4;
     if (size_q > 4096) size_q = 4096;
@@ -133,16 +146,22 @@ static const BlGlyph *get_glyph(int face_id, float size_px, uint32_t cp) {
         }
     }
 
-    FT_Face face = g_fonts.faces[face_id];
-    if (g_fonts.cur_size_q[face_id] != size_q) {
-        FT_F26Dot6 sz = (FT_F26Dot6)lround((double)size_q * 16.0); // (size_q/4)*64
-        FT_Set_Char_Size(face, 0, sz, 72, 72);
-        g_fonts.cur_size_q[face_id] = size_q;
+    int src = face_id;
+    FT_UInt gid = FT_Get_Char_Index(g_fonts.faces[src], cp);
+    for (int i = BL_FACE_MONO + 1; gid == 0 && i < BL_FACE_CAP && g_fonts.loaded[i]; i++) {
+        gid = FT_Get_Char_Index(g_fonts.faces[i], cp);
+        if (gid != 0) src = i;
+    }
+    if (gid == 0) {
+        if (is_emoji(cp)) return NULL;
+        gid = FT_Get_Char_Index(g_fonts.faces[src], 0xFFFD);
     }
 
-    FT_UInt gid = FT_Get_Char_Index(face, cp);
-    if (gid == 0 && cp != ' ') {
-        gid = FT_Get_Char_Index(face, '?');
+    FT_Face face = g_fonts.faces[src];
+    if (g_fonts.cur_size_q[src] != size_q) {
+        FT_F26Dot6 sz = (FT_F26Dot6)lround((double)size_q * 16.0); // (size_q/4)*64
+        FT_Set_Char_Size(face, 0, sz, 72, 72);
+        g_fonts.cur_size_q[src] = size_q;
     }
     if (FT_Load_Glyph(face, gid, FT_LOAD_RENDER | FT_LOAD_TARGET_NORMAL) != 0) {
         return NULL;
@@ -198,6 +217,27 @@ int32_t bloodline_font_init(const uint8_t *anton_path, size_t anton_len,
     return (g_fonts.loaded[0] && g_fonts.loaded[1]) ? 1 : 0;
 }
 
+// Adds a font for characters the bundled fonts lack. Ignores a font that is not installed or cannot scale.
+void bloodline_font_add_fallback(const uint8_t *path, size_t len) {
+    char cpath[1024];
+    copy_cstr(cpath, sizeof(cpath), path, len);
+    int slot = BL_FACE_MONO + 1;
+    while (slot < BL_FACE_CAP && g_fonts.loaded[slot]) slot++;
+    FT_Face face;
+    if (!g_fonts.inited || slot == BL_FACE_CAP || FT_New_Face(g_fonts.ft, cpath, 0, &face) != 0) return;
+    if (!FT_IS_SCALABLE(face)) {
+        FT_Done_Face(face);
+        return;
+    }
+    if (FT_HAS_MULTIPLE_MASTERS(face)) {
+        FT_Fixed regular = 400 << 16; // a variable font can open at its thinnest weight
+        FT_Set_Var_Design_Coordinates(face, 1, &regular);
+    }
+    g_fonts.faces[slot] = face;
+    g_fonts.cur_size_q[slot] = -1;
+    g_fonts.loaded[slot] = true;
+}
+
 void bloodline_font_shutdown(void) {
     if (!g_fonts.inited) return;
     for (int i = 0; i < GLYPH_CACHE_CAP; i++) {
@@ -207,7 +247,7 @@ void bloodline_font_shutdown(void) {
         }
         g_fonts.cache[i].used = false;
     }
-    for (int i = 0; i < 2; i++) {
+    for (int i = 0; i < BL_FACE_CAP; i++) {
         if (g_fonts.loaded[i]) {
             FT_Done_Face(g_fonts.faces[i]);
             g_fonts.loaded[i] = false;

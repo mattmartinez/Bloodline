@@ -4,6 +4,8 @@ namespace bloodline
 pub struct CommitEvent {
     pub sha: str
     pub author: str
+    pub email: str = ""
+    pub full_sha: str = ""
     pub time_utc: str
     pub date_label: str
     pub subject: str
@@ -23,6 +25,8 @@ pub struct RepoDataset {
     pub is_demo: bool
     pub events: Vec<CommitEvent>
     pub counts: Vec<DirCount>
+    /// Start of a commit's web address, or empty when the remote has no web page.
+    pub commit_url: str = ""
 }
 
 pub struct FilePoint {

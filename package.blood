@@ -1,8 +1,9 @@
 Package {
     name: "bloodline"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodline.main"
     caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Process]
     deps: [
         Dep { name: "git", source: .Blood, caps: [.Env, .Fs] },
     ]

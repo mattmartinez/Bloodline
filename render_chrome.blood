@@ -56,15 +56,11 @@ priv fn fit_text_ellipsis(face: i32, size_px: f64, text: str, max_w_px: f64) -> 
     "${prefix}..."
 }
 
-/// Computes the deterministic 7x7 pixel identicon mask matching bloodline.html.
+/// Computes a deterministic symmetric 7x7 pixel identicon mask from `author`.
 pub fn identicon_grid(author: str) -> [bool; 49] {
     let grid: [bool; 49] = [false; 49]
-    let acc: i32 = 3
-    for i in 0u64..author.len() {
-        let ch = author.byte(i).to_i32()
-        acc = acc.wrapping_mul(32).wrapping_add(ch)
-    }
-    let rng = Rng.new(acc.to_u32())
+    let seed = std.hash.fnv1a32(std.bytes.of_str(author).view_of())
+    let rng = Rng.new(seed)
     for col in 1u64..=3u64 {
         for row in 1u64..=5u64 {
             if rng.next() < 0.55 {
@@ -74,6 +70,11 @@ pub fn identicon_grid(author: str) -> [bool; 49] {
         }
     }
     grid
+}
+
+/// Text that decides a person's icon.
+pub fn icon_seed(author: str, email: str) -> str {
+    if email.is_empty() { author.clone() } else { std.text.ascii_lower_str(email) }
 }
 
 priv fn draw_identicon(mut c: Canvas, x: f64, y: f64, size: f64, scale: f64, author: str) {
@@ -251,6 +252,17 @@ priv fn draw_waveform(mut c: Canvas, ds: RepoDataset, rect: RectF, scale: f64, c
     c.disk_px(seek_x, cy, 3.25 * scale, 255.0, 244.0, 231.0, 1.0)
 }
 
+/// Commits up to this size draw their files at full size.
+priv const FULL_SIZE_FILES: f64 = 32.0
+/// Bigger commits skip the lines from folder to file, which would cover the picture.
+priv const MAX_TRACED_FILES: u64 = 128u64
+/// Share of the window's width that one name can take before it is shortened.
+priv const MAX_NAME_SHARE: f64 = 0.4
+
+priv fn file_crowd_scale(count: u64) -> f64 {
+    min_f64(1.0, std.f64.sqrt(FULL_SIZE_FILES / max_f64(1.0, count.to_f64())))
+}
+
 pub struct FrameView {
     pub t: f64
     pub curr: u64
@@ -284,6 +296,144 @@ priv fn cluster_commit_ordinal(ds: RepoDataset, dir_name: str, curr: u64) -> Opt
     .None
 }
 
+pub fn light_arteries(mut lit: Canvas, plate: Canvas, ds: RepoDataset, m: UiMetrics, clusters: [Cluster], lookup: Map<str, u64>, curr: u64) needs { Host } {
+    lit.copy_from(plate)
+    if curr >= ds.events.len() { return }
+    let unit = m.scene_scale * m.scale
+    let op = to_pix(m, m.origin_x, m.origin_y)
+    let hr = m.heart_r * unit
+    let hmask = HeartMask { active: true, x: op.x, y: op.y, r2: hr * hr }
+    let seen = Set.new<u64>()
+    for f in ds.events[curr].files {
+        let cidx = cluster_index(clusters, lookup, f)
+        let cl = clusters[cidx]
+        if cl.path.is_empty() || !seen.insert(cidx) { continue }
+        let path_pix = pts_to_pix(m, cl.path.view_of())
+        let shadow_r: Vec<f64> = Vec.with_capacity<f64>(path_pix.len())
+        for _ in 0u64..path_pix.len() { shadow_r.push(1.5 * unit) }
+        lit.polyline_shadow_px(path_pix.view_of(), shadow_r.view_of(), 15.0 * unit, 255.0, 25.0, 49.0, 0.78, hmask)
+        lit.polyline_px(path_pix.view_of(), 3.0 * unit, 255.0, 59.0, 73.0, 0.702, hmask)
+    }
+}
+
+/// Pulses the heart for a commit that touches files without an artery.
+priv fn draw_heart_pulse(mut frame: Canvas, m: UiMetrics, progress: f64) {
+    let unit = m.scene_scale * m.scale
+    let op = to_pix(m, m.origin_x, m.origin_y)
+    let out = clamp_f64(progress * 1.8, 0.0, 1.0)
+    let heat = 1.0 - out
+    frame.glow_px(op.x, op.y, (m.heart_r + 40.0) * unit, 255.0, 90.0, 80.0, 0.25 + 0.3 * heat)
+    frame.blood_drop_px(op.x, op.y, (m.heart_r / 46.0) * unit, 255.0, 244.0, 233.0, 0.0, 0.0, 0.0, 0.0)
+    frame.ring_px(op.x, op.y, (m.heart_r + 6.0 + 46.0 * out) * unit, 2.0 * unit, 255.0, 224.0, 207.0, 0.9 * heat)
+}
+
+/// Sends the comet down one artery and lights the hub at its end.
+priv fn draw_artery_pulse(mut frame: Canvas, m: UiMetrics, cl: Cluster, t: f64, progress: f64) {
+    let unit = m.scene_scale * m.scale
+    let op = to_pix(m, m.origin_x, m.origin_y)
+    let hr = m.heart_r * unit
+    let k = clamp_f64(progress * 1.8, 0.0, 1.0)
+    if k < 1.0 {
+        let tail: Vec<Pt> = Vec.with_capacity<Pt>(19u64)
+        for i in 0u64..19u64 {
+            let fi = i.to_f64()
+            let qt = clamp_f64(k - 0.003 * fi * fi, 0.0, 1.0)
+            let tp = sample_path(cl.path.view_of(), qt)
+            tail.push(to_pix(m, tp.x, tp.y))
+        }
+        let head = tail[0u64]
+        frame.polyline_px(tail.view_of(), 2.0 * unit, 255.0, 154.0, 126.0, 1.0, HeartMask { active: true, x: op.x, y: op.y, r2: hr * hr })
+        if hypot_f64(head.x - op.x, head.y - op.y) >= hr {
+            frame.glow_px(head.x, head.y, 36.0 * unit, 255.0, 87.0, 45.0, 1.0)
+            frame.disk_px(head.x, head.y, 4.0 * unit, 255.0, 237.0, 211.0, 1.0)
+        }
+    }
+
+    let cp = to_pix(m, cl.x, cl.y)
+    frame.glow_px(cp.x, cp.y, 67.0 * unit, 244.0, 25.0, 37.0, 0.5 + 0.22 * std.f64.cos(t * 4.0))
+    frame.disk_px(cp.x, cp.y, 5.0 * unit, 255.0, 246.0, 237.0, 1.0)
+}
+
+/// Draws the line from a folder's hub along its branch to one file.
+priv fn draw_file_trace(mut frame: Canvas, m: UiMetrics, cl: Cluster, fp: FilePoint, width: f64, alpha: f64) {
+    let trace: Vec<Pt> = [to_pix(m, cl.x, cl.y)]
+    let start_i: u64 = if fp.branch.len() > 22u64 { 22u64 } else { 0u64 }
+    for bi in start_i..fp.branch.len() { trace.push(to_pix(m, fp.branch[bi].x, fp.branch[bi].y)) }
+    trace.push(to_pix(m, fp.x, fp.y))
+    frame.polyline_px(trace.view_of(), width, 255.0, 124.0, 103.0, alpha, HeartMask.none())
+}
+
+/// Lights every file the commit touches and returns where each one is. Marks shrink on big commits so they stay readable.
+priv fn draw_touched_files(
+    mut frame: Canvas,
+    m: UiMetrics,
+    clusters: [Cluster],
+    lookup: Map<str, u64>,
+    file_points: Map<str, FilePoint>,
+    files: [str],
+    progress: f64,
+    hover_file: Option<u64>,
+) -> Vec<ActiveFileHit> {
+    let hits: Vec<ActiveFileHit> = []
+    let amp = std.f64.sin(PI * (progress * 0.75 + 0.15))
+    let crowd = file_crowd_scale(files.len)
+    let ring_r = 9.0 + 12.0 * progress
+    for fi in 0u64..files.len {
+        let .Some(fp) = file_points.get_view(files[fi]) else { continue }
+        let on_rim = fp.branch.is_empty()
+        let unit = m.scene_scale * m.scale * crowd * (if on_rim { 0.5 } else { 1.0 })
+        let at = to_pix(m, fp.x, fp.y)
+        let cl = clusters[cluster_index(clusters, lookup, files[fi])]
+        if hover_file == .Some(fi) {
+            if !on_rim { draw_file_trace(mut frame, m, cl, fp, 2.4 * unit, 0.96) }
+            frame.glow_px(at.x, at.y, 44.0 * unit, 255.0, 50.0, 25.0, 1.0)
+            frame.disk_px(at.x, at.y, 5.6 * unit, 255.0, 247.0, 213.0, 1.0)
+            frame.ring_px(at.x, at.y, ring_r * unit, 2.0 * unit, 255.0, 236.0, 220.0, 1.0)
+        } else {
+            if !on_rim && files.len <= MAX_TRACED_FILES { draw_file_trace(mut frame, m, cl, fp, 1.6 * unit, 0.73 * amp) }
+            frame.glow_px(at.x, at.y, 35.0 * unit, 255.0, 50.0, 25.0, 0.95 * amp)
+            frame.disk_px(at.x, at.y, 4.5 * unit, 255.0, 247.0, 213.0, 1.0)
+            frame.ring_px(at.x, at.y, ring_r * unit, 1.35 * unit, 255.0, 171.0, 145.0, 1.0)
+        }
+        hits.push(ActiveFileHit { file_idx: fi, x: at.x / m.scale, y: at.y / m.scale })
+    }
+    hits
+}
+
+priv fn draw_identity(mut frame: Canvas, ds: RepoDataset, m: UiMetrics) needs { Host } {
+    let drop_h = 0.95 * m.title_fs
+    let drop_w = 0.69 * m.title_fs
+    let title_cy = m.top_pad + m.title_fs * 0.5
+    let drop_sc = (drop_h * m.scale) / 51.0
+    frame.blood_drop_px((m.pad + drop_w * 0.5) * m.scale, title_cy * m.scale, drop_sc, 243.0, 34.0, 65.0, 0.0, 0.0, 0.0, 0.0)
+
+    let word_x = (m.pad + drop_w + 0.19 * m.title_fs) * m.scale
+    draw_text(mut frame, FACE_TITLE, m.title_fs * m.scale, 0.005 * m.title_fs * m.scale, word_x, title_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 243, 34, 65, 255, "BLOODLINE")
+
+    let repo_y = m.top_pad + m.title_fs * 1.12 + (if m.phone { 0.7 } else { 1.0 }) * m.repo_fs
+    let repo_px = m.repo_fs * m.scale
+    let rx = m.pad * m.scale
+    let ry = repo_y * m.scale
+    let right_x = (m.win_w - m.pad) * m.scale
+    let share = MAX_NAME_SHARE * (right_x - rx)
+    let owner = fit_text_ellipsis(FACE_MONO, repo_px, ds.owner, share)
+    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 255, 246, 239, 255, owner)
+    rx = rx + measure_text(FACE_MONO, repo_px, 0.0, owner) + 0.58 * repo_px
+    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 136, 99, 105, 255, "/")
+    rx = rx + measure_text(FACE_MONO, repo_px, 0.0, "/") + 0.58 * repo_px
+    let repo = fit_text_ellipsis(FACE_MONO, repo_px, ds.repo, if m.phone { right_x - rx } else { share })
+    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 255, 246, 239, 255, repo)
+    if !m.phone {
+        rx = rx + measure_text(FACE_MONO, repo_px, 0.0, repo) + 0.98 * repo_px
+        let br_fs = 0.87 * m.repo_fs
+        let icon_sz = 1.1 * br_fs
+        draw_branch_icon(mut frame, rx / m.scale, repo_y - icon_sz * 0.5, icon_sz, m.scale)
+        rx = rx + (icon_sz + 0.3 * br_fs) * m.scale
+        let branch = fit_text_ellipsis(FACE_MONO, br_fs * m.scale, ds.branch, right_x - rx)
+        draw_text(mut frame, FACE_MONO, br_fs * m.scale, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 195, 155, 158, 255, branch)
+    }
+}
+
 /// Renders one complete animated frame (circulatory pulse, particles, labels, header, footer, tooltip).
 /// Returns updated hit regions for interactive picking.
 pub fn render_frame(
@@ -312,9 +462,6 @@ pub fn render_frame(
     frame.copy_from(plate)
     let unit = m.scene_scale * m.scale
     let op = to_pix(m, m.origin_x, m.origin_y)
-    let heart_r_px = m.heart_r * unit
-    let heart_r2_px = heart_r_px * heart_r_px
-    let hmask = HeartMask { active: true, x: op.x, y: op.y, r2: heart_r2_px }
 
     // 1. Expanding heartbeat ring leaving the heart every 1.65s
     let heart_phase = (t - std.f64.floor(t / 1.65) * 1.65) / 1.65
@@ -347,84 +494,17 @@ pub fn render_frame(
     let lit_indices = Set.new<u64>()
     let active_files: Vec<ActiveFileHit> = []
     if curr < ds.events.len() {
-        let ev = ds.events[curr]
-        for f in ev.files {
-            let dir = top_folder(f)
-            if lookup.lookup(dir) is .Some(cidx) {
-                let _ = lit_indices.insert(cidx)
+        let files = ds.events[curr].files.view_of()
+        for f in files {
+            let cidx = cluster_index(clusters, lookup, f)
+            if !lit_indices.insert(cidx) { continue }
+            if clusters[cidx].path.is_empty() {
+                draw_heart_pulse(mut frame, m, progress)
+            } else {
+                draw_artery_pulse(mut frame, m, clusters[cidx], t, progress)
             }
         }
-
-        for cidx in lit_indices.items_view() {
-            if cidx >= clusters.len { continue }
-            let cl = clusters[cidx]
-            if cl.path.is_empty() { continue }
-            let k = clamp_f64(progress * 1.8, 0.0, 1.0)
-            let path_pix = pts_to_pix(m, cl.path.view_of())
-
-            // Glowing crimson highlight along active artery (masked outside heart)
-            let shadow_r: Vec<f64> = Vec.with_capacity<f64>(path_pix.len())
-            for _ in 0u64..path_pix.len() { shadow_r.push(1.5 * unit) }
-            frame.polyline_shadow_px(path_pix.view_of(), shadow_r.view_of(), 15.0 * unit, 255.0, 25.0, 49.0, 0.78, hmask)
-            frame.polyline_px(path_pix.view_of(), 3.0 * unit, 255.0, 59.0, 73.0, 0.702, hmask)
-
-            // Outward traveling comet pulse during first half of commit duration
-            if k < 1.0 {
-                let tail: Vec<Pt> = Vec.with_capacity<Pt>(19u64)
-                for i in 0u64..19u64 {
-                    let fi = i.to_f64()
-                    let qt = clamp_f64(k - 0.003 * fi * fi, 0.0, 1.0)
-                    let tp = sample_path(cl.path.view_of(), qt)
-                    tail.push(to_pix(m, tp.x, tp.y))
-                }
-                let head = tail[0u64]
-                frame.polyline_px(tail.view_of(), 2.0 * unit, 255.0, 154.0, 126.0, 1.0, hmask)
-                let hdx = head.x - op.x
-                let hdy = head.y - op.y
-                if hdx * hdx + hdy * hdy >= heart_r2_px {
-                    frame.glow_px(head.x, head.y, 36.0 * unit, 255.0, 87.0, 45.0, 1.0)
-                    frame.disk_px(head.x, head.y, 4.0 * unit, 255.0, 237.0, 211.0, 1.0)
-                }
-            }
-
-            // Pulsing destination cluster hub
-            let cp = to_pix(m, cl.x, cl.y)
-            frame.glow_px(cp.x, cp.y, 67.0 * unit, 244.0, 25.0, 37.0, 0.5 + 0.22 * std.f64.cos(t * 4.0))
-            frame.disk_px(cp.x, cp.y, 5.0 * unit, 255.0, 246.0, 237.0, 1.0)
-        }
-
-        // Active touched files (up to 32)
-        let fmax = if ev.files.len() < 32u64 { ev.files.len() } else { 32u64 }
-        let amp = std.f64.sin(PI * (progress * 0.75 + 0.15))
-        for fi in 0u64..fmax {
-            let fname = ev.files[fi]
-            if file_points.get_view(fname) is .Some(fp) {
-                if fp.branch.is_empty() { continue }
-                let dir = top_folder(fname)
-                let cidx = lookup.lookup(dir) ?? 0u64
-                if cidx >= clusters.len { continue }
-                let cl = clusters[cidx]
-
-                let trace: Vec<Pt> = []
-                trace.push(to_pix(m, cl.x, cl.y))
-                let start_i: u64 = if fp.branch.len() > 22u64 { 22u64 } else { 0u64 }
-                for bi in start_i..fp.branch.len() {
-                    trace.push(to_pix(m, fp.branch[bi].x, fp.branch[bi].y))
-                }
-                let fpix = to_pix(m, fp.x, fp.y)
-                trace.push(fpix)
-
-                let is_hov_file = match hover_file {
-                    .Some(hfi) => hfi == fi
-                    .None => false
-                }
-                frame.polyline_px(trace.view_of(), (if is_hov_file { 2.4 } else { 1.6 }) * unit, 255.0, 124.0, 103.0, if is_hov_file { 0.96 } else { 0.73 * amp }, HeartMask.none())
-                frame.glow_px(fpix.x, fpix.y, (if is_hov_file { 44.0 } else { 35.0 }) * unit, 255.0, 50.0, 25.0, if is_hov_file { 1.0 } else { 0.95 * amp })
-                frame.disk_px(fpix.x, fpix.y, (if is_hov_file { 5.6 } else { 4.5 }) * unit, 255.0, 247.0, 213.0, 1.0)
-                frame.ring_px(fpix.x, fpix.y, (9.0 + 12.0 * progress) * unit, (if is_hov_file { 2.0 } else { 1.35 }) * unit, 255.0, if is_hov_file { 236.0 } else { 171.0 }, if is_hov_file { 220.0 } else { 145.0 }, 1.0)
-                active_files.push(ActiveFileHit { file_idx: fi, x: fpix.x / m.scale, y: fpix.y / m.scale })
-            }
-        }
+        active_files = draw_touched_files(mut frame, m, clusters, lookup, file_points, files, progress, hover_file)
     }
 
     // 4. Directory pill labels with thin leader lines
@@ -508,32 +588,7 @@ pub fn render_frame(
     }
 
     // 5. Top-left identity: red drop + Anton BLOODLINE wordmark + owner / repo + branch
-    let drop_h = 0.95 * m.title_fs
-    let drop_w = 0.69 * m.title_fs
-    let title_cy = m.top_pad + m.title_fs * 0.5
-    let drop_sc = (drop_h * m.scale) / 51.0
-    frame.blood_drop_px((m.pad + drop_w * 0.5) * m.scale, title_cy * m.scale, drop_sc, 243.0, 34.0, 65.0, 0.0, 0.0, 0.0, 0.0)
-
-    let word_x = (m.pad + drop_w + 0.19 * m.title_fs) * m.scale
-    draw_text(mut frame, FACE_TITLE, m.title_fs * m.scale, 0.005 * m.title_fs * m.scale, word_x, title_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 243, 34, 65, 255, "BLOODLINE")
-
-    let repo_y = m.top_pad + m.title_fs * 1.12 + (if m.phone { 0.7 } else { 1.0 }) * m.repo_fs
-    let repo_px = m.repo_fs * m.scale
-    let rx = m.pad * m.scale
-    let ry = repo_y * m.scale
-    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 255, 246, 239, 255, ds.owner)
-    rx = rx + measure_text(FACE_MONO, repo_px, 0.0, ds.owner) + 0.58 * repo_px
-    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 136, 99, 105, 255, "/")
-    rx = rx + measure_text(FACE_MONO, repo_px, 0.0, "/") + 0.58 * repo_px
-    draw_text(mut frame, FACE_MONO, repo_px, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 255, 246, 239, 255, ds.repo)
-    if !m.phone {
-        rx = rx + measure_text(FACE_MONO, repo_px, 0.0, ds.repo) + 0.98 * repo_px
-        let br_fs = 0.87 * m.repo_fs
-        let icon_sz = 1.1 * br_fs
-        draw_branch_icon(mut frame, rx / m.scale, repo_y - icon_sz * 0.5, icon_sz, m.scale)
-        rx = rx + (icon_sz + 0.3 * br_fs) * m.scale
-        draw_text(mut frame, FACE_MONO, br_fs * m.scale, 0.0, rx, ry, ALIGN_LEFT, YMODE_MIDDLE, 195, 155, 158, 255, ds.branch)
-    }
+    draw_identity(mut frame, ds, m)
 
     // 6. Top-right date, ECG trace, and UTC clock
     let cur_date = if curr < ds.events.len() { ds.events[curr].date_label.clone() } else { ds.date_label.clone() }
@@ -597,14 +652,18 @@ pub fn render_frame(
         let id_sz = 1.36 * m.log_fs
         let row1_cy = m.log_y + id_sz * 0.5
         let lx = m.pad
-        draw_identicon(mut frame, lx, m.log_y, id_sz, m.scale, ev.author)
+        draw_identicon(mut frame, lx, m.log_y, id_sz, m.scale, icon_seed(ev.author, ev.email))
         lx = lx + id_sz + 0.55 * m.log_fs
 
         let author_x = lx * m.scale
-        draw_text(mut frame, FACE_MONO, log_px, 0.0, author_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 243, 235, 255, ev.author)
-        let sha_x = author_x + measure_text(FACE_MONO, log_px, 0.0, ev.author) + 0.83 * log_px
         let sha_w = measure_text(FACE_MONO, log_px, 0.0, ev.sha)
-        sha_rect = RectF { x: sha_x / m.scale - 3.0, y: m.log_y - 2.0, w: sha_w / m.scale + 6.0, h: id_sz + 4.0 }
+        let author_room = if m.phone { right_x - sha_w - 0.83 * log_px - author_x } else { MAX_NAME_SHARE * (right_x - m.pad * m.scale) }
+        let author = fit_text_ellipsis(FACE_MONO, log_px, ev.author, author_room)
+        draw_text(mut frame, FACE_MONO, log_px, 0.0, author_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, 255, 243, 235, 255, author)
+        let sha_x = author_x + measure_text(FACE_MONO, log_px, 0.0, author) + 0.83 * log_px
+        if !ds.commit_url.is_empty() {
+            sha_rect = RectF { x: sha_x / m.scale - 3.0, y: m.log_y - 2.0, w: sha_w / m.scale + 6.0, h: id_sz + 4.0 }
+        }
         let (shr, shg, shb): (i32, i32, i32) = if fv.hover_sha { (255, 128, 138) } else { (255, 81, 99) }
         draw_text(mut frame, FACE_MONO, log_px, 0.0, sha_x, row1_cy * m.scale, ALIGN_LEFT, YMODE_MIDDLE, shr, shg, shb, 255, ev.sha)
         if fv.hover_sha {
@@ -732,6 +791,7 @@ pub fn render_frame(
     }
     if !tip_txt.is_empty() {
         let tip_fs = 12.0 * m.scale
+        tip_txt = fit_text_ellipsis(FACE_MONO, tip_fs, tip_txt, (m.win_w - 33.0) * m.scale)
         let tw = measure_text(FACE_MONO, tip_fs, 0.0, tip_txt) / m.scale + 22.0
         let th = 28.0
         let tx = clamp_f64(hover_x + 12.0, 5.0, m.win_w - tw - 6.0)

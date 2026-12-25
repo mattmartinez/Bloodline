@@ -156,3 +156,146 @@ test "player stepping, rate cycling, scrubbing, and keyboard controls" {
     let _ = p.on_key(KEY_ESCAPE)
     assert p.pinned_cluster.is_none()
 }
+
+priv fn commit(files: Vec<str>) -> CommitEvent {
+    CommitEvent { sha: "abc1234", full_sha: "abc1234def", author: "Ada", time_utc: "00:00:00", date_label: "01 JAN 1970", subject: "change", files: files.clone() }
+}
+
+/// A repository with 15 folders of 2 files each and 3 root files.
+priv fn small_repo(move events: Vec<CommitEvent>, commit_url: str) -> RepoDataset {
+    let counts: Vec<DirCount> = [DirCount { path: "", count: 3u64 }]
+    for i in 0u64..15u64 { counts.push(DirCount { path: "dir${i}", count: 2u64 }) }
+    RepoDataset { owner: "o", repo: "r", branch: "main", date_label: "", is_demo: false, events, counts, commit_url: commit_url.clone() }
+}
+
+test "folders without an artery belong to the heart" {
+    let ds = small_repo([commit(["gone/a", "gone/b", "gone/c", "README.md"])], "")
+    let (clusters, lookup) = build_clusters(ds, false)
+    let heart = clusters.len() - 1u64
+    assert clusters.len() == 14u64
+    assert clusters[heart].name == ""
+    assert !lookup.contains("gone")
+    assert cluster_index(clusters.view_of(), lookup, "gone/a") == heart
+    assert cluster_index(clusters.view_of(), lookup, "README.md") == heart
+    let without_artery = [i for i in 0u64..15u64 if cluster_index(clusters.view_of(), lookup, "dir${i}/x") == heart]
+    assert without_artery.len() == 2u64
+    assert lookup.lookup("dir0") == .Some(cluster_index(clusters.view_of(), lookup, "dir0/x"))
+}
+
+test "a big commit lights every file that has an artery or belongs to the root" {
+    provide { Host } {
+        let files = ["dir0/f${i}" for i in 0u64..200u64]
+        files.push("README.md")
+        files.push("gone/a")
+        let p = Player.new(small_repo([commit(files)], ""), 1280.0, 816.0, 1.0, 0u64, 0.19, false)
+        p.draw()
+        assert p.active_files.len() == 201u64
+        assert p.hit_heart(p.active_files[200u64].x, p.active_files[200u64].y)
+    }
+}
+
+test "folder labels stay clickable when a commit lights hundreds of files" {
+    provide { Host } {
+        let events: Vec<CommitEvent> = [commit([]), commit(["dir${i % 15u64}/f${i}" for i in 0u64..900u64])]
+        let p = Player.new(small_repo(move events, ""), 1280.0, 816.0, 1.0, 1u64, 0.19, false)
+        p.draw()
+        assert !p.labels.is_empty()
+        for i in 0u64..p.active_files.len() {
+            let lbl = p.labels[i % p.labels.len()]
+            p.active_files[i].x = lbl.cx
+            p.active_files[i].y = lbl.cy
+        }
+        for lbl in p.labels {
+            assert p.hit_active_file(lbl.cx, lbl.cy).is_none()
+            assert p.hit_cluster(lbl.cx, lbl.cy) == .Some(lbl.cluster_idx)
+        }
+    }
+}
+
+test "the pointer reaches less far around the small lights of a big commit" {
+    provide { Host } {
+        let few = Player.new(small_repo([commit(["dir0/a"])], ""), 1280.0, 816.0, 1.0, 0u64, 0.19, false)
+        few.draw()
+        few.labels.clear()
+        assert few.hit_active_file(few.active_files[0u64].x + 12.0, few.active_files[0u64].y) == .Some(0u64)
+        for _ in 0u64..511u64 { few.active_files.push(ActiveFileHit { file_idx: 1u64, x: -500.0, y: 0.0 }) }
+        assert few.hit_active_file(few.active_files[0u64].x + 12.0, few.active_files[0u64].y).is_none()
+        assert few.hit_active_file(few.active_files[0u64].x + 3.0, few.active_files[0u64].y) == .Some(0u64)
+    }
+}
+
+test "people who share a mail host get different icons, and one person keeps one icon" {
+    let people = [identicon_grid(icon_seed("x", "${name}@gmail.com")) for name in ["alice", "bob", "carol.smith", "dean.smith", "john.smith"]]
+    for i in 0u64..people.len() {
+        for j in (i + 1u64)..people.len() { assert people[i] != people[j] }
+    }
+    assert icon_seed("Ada", "Ada@Example.org") == icon_seed("ada l", "ada@example.org")
+    assert icon_seed("Ada", "") == "Ada"
+}
+
+test "a lit root file can be hovered, and the rest of the heart still toggles playback" {
+    provide { Host } {
+        let p = Player.new(small_repo([commit(["README.md"])], ""), 1280.0, 816.0, 1.0, 0u64, 0.19, false)
+        p.draw()
+        let dot = p.active_files[0u64]
+        let _ = p.on_mouse_move(dot.x, dot.y)
+        assert p.hover_file == .Some(0u64)
+        let _ = p.on_mouse_move(p.m.scene_ox + p.m.origin_x * p.m.scene_scale, p.m.scene_oy + p.m.origin_y * p.m.scene_scale)
+        assert p.hover_file.is_none()
+        let _ = p.on_mouse_down(p.hover_x, p.hover_y)
+        assert p.playing
+    }
+}
+
+test "the file under the pointer is forgotten when the commit changes" {
+    provide { Host } {
+        let p = Player.new(small_repo([commit(["README.md"]), commit(["LICENSE"])], ""), 1280.0, 816.0, 1.0, 0u64, 0.98, true)
+        p.draw()
+        let _ = p.on_mouse_move(p.active_files[0u64].x, p.active_files[0u64].y)
+        p.draw()
+        assert p.hover_file == .Some(0u64)
+        p.tick(0.09)
+        p.draw()
+        assert p.curr == 1u64
+        assert p.hover_file.is_none()
+    }
+}
+
+test "the commit hash is a link only when the remote has a web page" {
+    provide { Host } {
+        let local = Player.new(small_repo([commit(["README.md"])], ""), 1280.0, 816.0, 1.0, 0u64, 0.19, false)
+        local.draw()
+        assert local.sha_rect.w == 0.0
+        assert local.current_commit_url() == ""
+        let hosted = Player.new(small_repo([commit(["README.md"])], "https://git.example/o/r/commit/"), 1280.0, 816.0, 1.0, 0u64, 0.19, false)
+        hosted.draw()
+        assert hosted.sha_rect.w > 0.0
+        assert hosted.current_commit_url() == "https://git.example/o/r/commit/abc1234def"
+        assert hosted.on_mouse_down(hosted.sha_rect.x + 1.0, hosted.sha_rect.y + 1.0) == ACT_OPEN_COMMIT_URL
+    }
+}
+
+priv fn cli_error(args: Vec<str>) -> str {
+    try { let _ = parse_cli(args.view_of())?; "" } catch { StartError { message, status } => "${status} ${message}" }
+}
+
+test "bad command lines are refused" {
+    assert cli_error(["repo", "--paused", "--width", "900", "--commit", "7"]) == ""
+    assert cli_error(["--pasued"]) == "2 unknown option --pasued"
+    assert cli_error(["--render"]) == "2 --render needs a value"
+    assert cli_error(["--render", "--paused"]) == "2 --render needs a value"
+    assert cli_error(["a", "b"]) == "2 expected one repository path, not both \"a\" and \"b\""
+    assert cli_error(["--commit", "0"]) == "2 --commit needs a whole number from 1, not \"0\""
+    for bad in ["wide", "nan", "inf", "100", "1e9"] {
+        assert cli_error(["--width", bad.clone()]) == "2 --width needs a number from 320.0 to 8192.0, not \"${bad}\""
+    }
+}
+
+test "the first commit shown is 61 for the demo and the latest for a repository" {
+    let repo = small_repo([commit([]), commit([]), commit([])], "")
+    assert start_index(CliConfig {}, demo_dataset())? == 60u64
+    assert start_index(CliConfig {}, repo)? == 2u64
+    assert start_index(CliConfig { commit_one_based: .Some(1u64) }, repo)? == 0u64
+    let refused = try { let _ = start_index(CliConfig { commit_one_based: .Some(4u64) }, repo)?; "" } catch { StartError { message, .. } => message }
+    assert refused == "--commit needs a whole number from 1 to 3, not \"4\""
+}

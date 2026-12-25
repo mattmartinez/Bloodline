@@ -354,5 +354,6 @@ pub fn demo_dataset() -> RepoDataset {
         is_demo: true,
         events,
         counts,
+        commit_url: "https://github.com/anomalyco/blood/commit/",
     }
 }

@@ -12,6 +12,9 @@ pub struct Player {
     pub m: UiMetrics
     pub plate: Canvas
     pub frame: Canvas
+    pub lit: Canvas
+    /// The commit whose arteries `lit` shows.
+    pub lit_for: Option<u64>
     pub clusters: Vec<Cluster>
     pub lookup: Map<str, u64>
     pub ambient: Vec<AmbientSpark>
@@ -52,6 +55,8 @@ pub fn Player.new(move ds: RepoDataset, win_w: f64, win_h: f64, scale: f64, star
         m,
         plate,
         frame,
+        lit: Canvas.new(m.pix_w, m.pix_h),
+        lit_for: .None,
         clusters,
         lookup,
         ambient,
@@ -95,6 +100,8 @@ pub fn Player.resize(mut p: Player, win_w: f64, win_h: f64, scale: f64) {
     p.ambient = ambient
     p.file_points = file_points
     p.frame = Canvas.new(p.m.pix_w, p.m.pix_h)
+    p.lit = Canvas.new(p.m.pix_w, p.m.pix_h)
+    p.lit_for = .None
     p.dirty = true
 }
 
@@ -183,9 +190,19 @@ pub fn Player.hit_heart(p: Player, x: f64, y: f64) -> bool {
     hypot_f64(x - hx, y - hy) <= p.m.heart_r * p.m.scene_scale
 }
 
+priv fn hit_label(labels: [LabelBox], x: f64, y: f64) -> Option<u64> {
+    for lbl in labels {
+        if std.f64.abs(x - lbl.cx) < lbl.w * 0.5 + 5.0 && std.f64.abs(y - lbl.cy) < lbl.h * 0.5 + 5.0 {
+            return .Some(lbl.cluster_idx)
+        }
+    }
+    .None
+}
+
 pub fn Player.hit_active_file(p: Player, x: f64, y: f64) -> Option<u64> {
-    if y > p.m.scene_h { return .None }
-    let best_d = 16.0
+    if y > p.m.scene_h || hit_label(p.labels.view_of(), x, y).is_some() { return .None }
+    let reach = max_f64(4.0, 16.0 * file_crowd_scale(p.active_files.len()))
+    let best_d = if p.hit_heart(x, y) { min_f64(6.0, reach) } else { reach }
     let best: Option<u64> = .None
     for af in p.active_files {
         let d = hypot_f64(x - af.x, y - af.y)
@@ -199,11 +216,7 @@ pub fn Player.hit_active_file(p: Player, x: f64, y: f64) -> Option<u64> {
 
 pub fn Player.hit_cluster(p: Player, x: f64, y: f64) -> Option<u64> {
     if y > p.m.scene_h { return .None }
-    for lbl in p.labels {
-        if std.f64.abs(x - lbl.cx) < lbl.w * 0.5 + 5.0 && std.f64.abs(y - lbl.cy) < lbl.h * 0.5 + 5.0 {
-            return .Some(lbl.cluster_idx)
-        }
-    }
+    if hit_label(p.labels.view_of(), x, y) is .Some(ci) { return .Some(ci) }
     for ci in 0u64..p.clusters.len() {
         let cl = p.clusters[ci]
         if cl.name.is_empty() { continue }
@@ -252,10 +265,11 @@ pub fn Player.jump_to_cluster_commit(mut p: Player, cidx: u64) {
     }
 }
 
+/// Web address of the current commit, or empty when the remote has no web page.
 pub fn Player.current_commit_url(p: Player) -> str {
-    if p.curr >= p.ds.events.len() { return "" }
-    let sha = p.ds.events[p.curr].sha
-    "https://github.com/${p.ds.owner}/${p.ds.repo}/commit/${sha}"
+    if p.curr >= p.ds.events.len() || p.ds.commit_url.is_empty() { return "" }
+    let ev = p.ds.events[p.curr]
+    "${p.ds.commit_url}${if ev.full_sha.is_empty() { ev.sha } else { ev.full_sha }}"
 }
 
 /// Returns desired cursor kind (`CUR_DEFAULT`, `CUR_POINTER`, `CUR_EW`).
@@ -293,6 +307,14 @@ pub fn Player.on_mouse_move(mut p: Player, x: f64, y: f64) -> i32 {
         }
         return CUR_POINTER
     }
+    let fhit = p.hit_active_file(x, y)
+    if fhit.is_some() {
+        p.hover_file = fhit
+        p.focus_cluster = .None
+        p.show_tip = false
+        p.dirty = true
+        return CUR_POINTER
+    }
     if p.hit_heart(x, y) {
         if p.show_tip || p.hover_file.is_some() {
             p.show_tip = false
@@ -300,14 +322,6 @@ pub fn Player.on_mouse_move(mut p: Player, x: f64, y: f64) -> i32 {
             p.hover_file = .None
             p.dirty = true
         }
-        return CUR_POINTER
-    }
-    let fhit = p.hit_active_file(x, y)
-    if fhit.is_some() {
-        p.hover_file = fhit
-        p.focus_cluster = .None
-        p.show_tip = false
-        p.dirty = true
         return CUR_POINTER
     }
     if p.hover_file.is_some() {
@@ -367,6 +381,12 @@ pub fn Player.on_mouse_down(mut p: Player, x: f64, y: f64) -> i32 {
         p.dirty = true
         return ACT_NONE
     }
+    if p.hit_active_file(x, y) is .Some(fi) {
+        p.hover_file = .Some(fi)
+        p.show_files_popover = !p.show_files_popover
+        p.dirty = true
+        return ACT_NONE
+    }
     if p.hit_heart(x, y) {
         p.manual_ring_age = 0.0
         p.show_files_popover = false
@@ -375,12 +395,6 @@ pub fn Player.on_mouse_down(mut p: Player, x: f64, y: f64) -> i32 {
         } else {
             p.playing = !p.playing
         }
-        p.dirty = true
-        return ACT_NONE
-    }
-    if p.hit_active_file(x, y) is .Some(fi) {
-        p.hover_file = .Some(fi)
-        p.show_files_popover = !p.show_files_popover
         p.dirty = true
         return ACT_NONE
     }
@@ -483,9 +497,14 @@ pub fn Player.on_key(mut p: Player, key: i32) -> i32 {
 }
 
 pub fn Player.draw(mut p: Player) needs { Host } {
+    if p.lit_for != .Some(p.curr) {
+        light_arteries(mut p.lit, p.plate, p.ds, p.m, p.clusters.view_of(), p.lookup, p.curr)
+        p.lit_for = .Some(p.curr)
+        p.hover_file = .None
+    }
     let hits = render_frame(
         mut p.frame,
-        p.plate,
+        p.lit,
         p.ds,
         p.m,
         p.clusters.view_of(),

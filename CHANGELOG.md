@@ -1,5 +1,35 @@
 # Changelog
 
+## v0.1.1
+
+This release fixes wrong pictures, slow frames, and ignored command-line mistakes.
+
+### Behavior changes
+
+- `bloodline` without a path opens the repository in the current folder. It shows the demo only outside a repository, and `--demo` always shows it.
+- Bare repositories and `.git` directories open directly by their own path, even when placed inside another repository.
+- A path that does not exist, is not in a repository, or has no commits prints the reason and exits with status 1. Before, Bloodline showed the demo or the repository around the path.
+- An unknown option, a missing value, or an out-of-range value prints the reason and exits with status 2. Before, Bloodline ignored it or silently clamped `--commit`.
+
+### Pictures
+
+- An empty commit lights nothing. Before, it lit files all over the repository.
+- The oldest commit of a shallow clone lights nothing, because its parent is missing. Before, it lit every file.
+- Root files light up on the rim of the heart. Before, a commit that touched only root files lit nothing.
+- The heart pulses for files in folders without an artery. These are deleted folders and folders after the 13 busiest.
+- Deleted folders no longer take an artery, and folders that hold only submodules keep their artery.
+- Every file in a commit lights up. Before, Bloodline stopped at 32. The lights and pointer reach shrink on bigger commits, and folder labels stay clickable.
+- Names and subjects in Greek, Cyrillic, Vietnamese, Chinese, Japanese, and Korean show when a system font has them. Before, they showed as question marks. Emoji without a font are left out.
+- Long owner, repository, branch, and author names end in an ellipsis instead of running out of the window.
+- Author icons hash the full email address so people who share a mail host get distinct icons, while one person keeps one icon across several names. Names follow `.mailmap`, including `.mailmap` in the `HEAD` tree of bare repositories.
+- The file tooltip closes when the commit changes. Before, it named a file from the next commit.
+- The commit hash links to the host of the `origin` remote, normalizing SSH host aliases and `ssh.` subdomains. Without a web page, it is not a link. Before, every link went to GitHub.
+
+### Speed
+
+- Playback redraws the glow of lit arteries once per commit instead of on every frame. On a synthetic 1,024-file commit across 13 arteries at 2560 by 1440 pixels, steady frame time drops from 235 to 404 milliseconds down to 21 to 43 milliseconds. The first frame of a new commit takes up to 125 milliseconds.
+- Resizing stretches the current picture and rebuilds it once, after the size settles.
+
 ## v0.1.0
 
 Initial release of Bloodline, a Git repository circulatory visualizer written in Blood 0.0.20.

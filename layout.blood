@@ -173,6 +173,11 @@ pub fn demo_templates() -> Vec<(str, GroupTemplate)> {
     out
 }
 
+/// Index of the cluster that draws `file`. A file whose folder has no artery belongs to the heart, which is always the last cluster.
+pub fn cluster_index(clusters: [Cluster], lookup: Map<str, u64>, file: str) -> u64 {
+    lookup.lookup(top_folder(file)) ?? clusters.len - 1u64
+}
+
 /// Builds clusters for either the exact anomalyco/blood showcase or any local Git repository.
 /// For arbitrary repos, maps the top-13 busiest directories onto the exact organic vascular slots
 /// so the silhouette and visual balance stay true to Bloodline's art direction.
@@ -194,9 +199,6 @@ pub fn build_clusters(ds: RepoDataset, compact_canvas: bool) -> (Vec<Cluster>, M
         let seen = Set.new<str>()
         for f in ev.files {
             let top = top_folder(f)
-            if !dir_totals.contains(top) {
-                dir_totals.insert(top.clone(), 1u64)
-            }
             if seen.insert(top.clone()) {
                 let prev = commit_hits.lookup(top) ?? 0u64
                 commit_hits.insert(top, prev + 1u64)
@@ -241,7 +243,6 @@ pub fn build_clusters(ds: RepoDataset, compact_canvas: bool) -> (Vec<Cluster>, M
 
     let clusters: Vec<Cluster> = Vec.with_capacity<Cluster>(names_in_order.len())
     let lookup = Map.new<str, u64>()
-    let total_non_root = if names_in_order.len() > 0u64 { names_in_order.len() - 1u64 } else { 0u64 }
 
     for idx in 0u64..names_in_order.len() {
         let name = names_in_order[idx].clone()
@@ -283,15 +284,6 @@ pub fn build_clusters(ds: RepoDataset, compact_canvas: bool) -> (Vec<Cluster>, M
             path: [],
             file_pts: [],
         })
-    }
-
-    // Map any overflow directories (beyond top 13 in large non-demo repos) into root or last cluster
-    if !ds.is_demo && total_non_root > 0u64 {
-        for k in dir_totals.keys_view() {
-            if !lookup.contains(k) {
-                lookup.insert(k.clone(), total_non_root)
-            }
-        }
     }
 
     (clusters, lookup)
