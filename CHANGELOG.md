@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Building
+
+- `package.blood` names Blood 0.0.20, so Blood 0.0.21 and 0.0.22 hand over to it. Before, they refused to check or build Bloodline. Blood 0.0.23 and 0.0.24 still refuse unless `BLOOD_TOOLCHAIN=0.0.20` is set.
+
 ## v0.1.1
 
 This release fixes wrong pictures, slow frames, and ignored command-line mistakes.
