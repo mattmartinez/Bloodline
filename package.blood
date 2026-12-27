@@ -1,6 +1,6 @@
 Package {
     name: "bloodline"
-    version: "0.1.1"
+    version: "0.2.0"
     toolchain: "0.0.20"
     entry: "bloodline.main"
     caps: [.Env, .Fs, .Stdio]
