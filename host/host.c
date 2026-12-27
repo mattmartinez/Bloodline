@@ -564,12 +564,6 @@ void bloodline_sleep_ms(uint32_t ms) {
     SDL_Delay(ms);
 }
 
-void bloodline_copy_bytes(uint8_t *dst, size_t dst_len, const uint8_t *src, size_t src_len) {
-    if (!dst || !src) return;
-    size_t n = dst_len < src_len ? dst_len : src_len;
-    if (n > 0) memcpy(dst, src, n);
-}
-
 int32_t bloodline_open_url(const uint8_t *url, size_t len) {
     if (!url || len == 0) return 0;
     char buf[1024];

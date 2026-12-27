@@ -173,118 +173,26 @@ pub fn demo_templates() -> Vec<(str, GroupTemplate)> {
     out
 }
 
-/// Index of the cluster that draws `file`. A file whose folder has no artery belongs to the heart, which is always the last cluster.
-pub fn cluster_index(clusters: [Cluster], lookup: Map<str, u64>, file: str) -> u64 {
-    lookup.lookup(top_folder(file)) ?? clusters.len - 1u64
-}
-
-/// Builds clusters for either the exact anomalyco/blood showcase or any local Git repository.
-/// For arbitrary repos, maps the top-13 busiest directories onto the exact organic vascular slots
-/// so the silhouette and visual balance stay true to Bloodline's art direction.
-pub fn build_clusters(ds: RepoDataset, compact_canvas: bool) -> (Vec<Cluster>, Map<str, u64>) {
+/// Puts every cluster on one of the fixed slots, so the silhouette stays true to Bloodline's art direction.
+pub fn build_clusters(growth: Growth, compact_canvas: bool) -> Vec<Cluster> {
     let templates = demo_templates()
-    let dir_totals = Map.new<str, u64>()
-    let commit_hits = Map.new<str, u64>()
-
-    for dc in ds.counts {
-        let top = if dc.path.is_empty() { "" } else {
-            let f = top_folder(dc.path)
-            if f.is_empty() { dc.path.clone() } else { f }
-        }
-        let prev = dir_totals.lookup(top) ?? 0u64
-        dir_totals.insert(top, prev + dc.count)
-    }
-
-    for ev in ds.events {
-        let seen = Set.new<str>()
-        for f in ev.files {
-            let top = top_folder(f)
-            if seen.insert(top.clone()) {
-                let prev = commit_hits.lookup(top) ?? 0u64
-                commit_hits.insert(top, prev + 1u64)
-            }
-        }
-    }
-
-    let names_in_order: Vec<str> = []
-    if ds.is_demo {
-        for pair in templates {
-            names_in_order.push(pair.0.clone())
-        }
-    } else {
-        // Rank non-root directories by file count + commit activity, map onto slots 0..13
-        let ranked: Vec<(str, u64)> = []
-        for k in dir_totals.keys_view() {
-            if k.is_empty() { continue }
-            let fc = dir_totals.lookup(k) ?? 0u64
-            let cc = commit_hits.lookup(k) ?? 0u64
-            ranked.push((k.clone(), fc + cc * 2u64))
-        }
-        // Simple insertion sort descending by score
-        let rn = ranked.len()
-        let i: u64 = 1u64
-        while i < rn {
-            let j = i
-            while j > 0u64 && ranked[j].1 > ranked[j - 1u64].1 {
-                let tmp = ranked[j].clone()
-                ranked[j] = ranked[j - 1u64].clone()
-                ranked[j - 1u64] = tmp
-                j -= 1u64
-            }
-            i += 1u64
-        }
-        let take_n = if rn < 13u64 { rn } else { 13u64 }
-        for k in 0u64..take_n {
-            names_in_order.push(ranked[k].0.clone())
-        }
-        // Always put root "" last
-        names_in_order.push("")
-    }
-
-    let clusters: Vec<Cluster> = Vec.with_capacity<Cluster>(names_in_order.len())
-    let lookup = Map.new<str, u64>()
-
-    for idx in 0u64..names_in_order.len() {
-        let name = names_in_order[idx].clone()
-        let is_root = name.is_empty()
-        let tmpl = if is_root {
-            templates[13u64].1
-        } else if idx < 13u64 {
-            templates[idx].1
-        } else {
-            templates[12u64].1
-        }
-        let cx = if compact_canvas { tmpl.cx } else { tmpl.x }
-        let cy = if compact_canvas { tmpl.cy } else { tmpl.y }
-        let cr = if compact_canvas { tmpl.cr } else { tmpl.r }
-        let fc = dir_totals.lookup(name) ?? 0u64
-        // Keep exact real file_count for tooltips, while giving small repos enough visual dots to read clearly
-        let vis_fc = if ds.is_demo || is_root {
-            fc
-        } else if idx < 2u64 {
-            if fc < 64u64 { 64u64 } else { fc }
-        } else {
-            if fc < 24u64 { 24u64 } else { fc }
-        }
-        let cc = commit_hits.lookup(name) ?? 0u64
-        lookup.insert(name.clone(), idx)
+    let clusters: Vec<Cluster> = Vec.with_capacity<Cluster>(growth.names.len())
+    for idx in 0u64..growth.names.len() {
+        let is_heart = idx == growth.names.len() - 1u64
+        let tmpl = templates[if is_heart { 13u64 } else { idx }].1
         clusters.push(Cluster {
-            name,
-            x: cx,
-            y: cy,
-            r: cr,
+            name: growth.names[idx].clone(),
+            x: if compact_canvas { tmpl.cx } else { tmpl.x },
+            y: if compact_canvas { tmpl.cy } else { tmpl.y },
+            r: if compact_canvas { tmpl.cr } else { tmpl.r },
             k: tmpl.k,
             l: tmpl.l,
             lx: tmpl.lx,
             ly: tmpl.ly,
-            file_count: fc,
-            visual_count: vis_fc,
-            commit_count: cc,
+            commit_count: growth.commits[idx],
             idx,
-            path: [],
-            file_pts: [],
+            alive: Vec.filled<u64>(growth.dots[idx], 0u64),
         })
     }
-
-    (clusters, lookup)
+    clusters
 }

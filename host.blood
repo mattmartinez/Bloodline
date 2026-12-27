@@ -67,7 +67,6 @@ extern service Host {
     fn win_poll(mut out_ev: [i32]) -> i32 = "bloodline_win_poll"
     fn now_ms() -> u64 = "bloodline_now_ms"
     fn sleep_ms(ms: u32) = "bloodline_sleep_ms"
-    fn copy_bytes(mut dst: [u8], src: [u8]) = "bloodline_copy_bytes"
     fn open_url(url: [u8]) -> i32 = "bloodline_open_url"
     fn exe_dir(mut out: [u8]) -> i32 = "bloodline_exe_dir"
 }

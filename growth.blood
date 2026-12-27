@@ -1,0 +1,188 @@
+/// Works out which files exist after each commit, and which dot stands for each of them.
+namespace bloodline
+
+priv const MAX_ARTERIES: u64 = 13u64
+/// The heart's rim has room for this many dots. More root files share them.
+priv const MAX_RIM_DOTS: u64 = 48u64
+
+/// A file that appears at a dot, or leaves it.
+@derive(Copy)
+pub struct Step {
+    pub at: Spot
+    pub born: bool
+}
+
+/// The whole history of the body. It doesn't depend on the window.
+pub struct Growth {
+    /// The folder of each cluster, busiest first. The heart comes last and has no name.
+    pub names: Vec<str>
+    pub lookup: Map<str, u64>
+    /// How many commits touch each cluster.
+    pub commits: Vec<u64>
+    /// The most files each cluster ever holds at once. The heart stops at `MAX_RIM_DOTS`.
+    pub dots: Vec<u64>
+    /// Files that exist before the first commit.
+    pub before: Vec<Step>
+    /// Files that each commit adds and deletes.
+    pub steps: Vec<Vec<Step>>
+    /// Where every file of every commit sits. Files in folders without an artery sit nowhere.
+    pub spots: Vec<Vec<Option<Spot>>>
+}
+
+/// Index of the cluster that `file` belongs to. The heart takes files whose folder has no artery.
+pub fn Growth.cluster_of(g: Growth, file: str) -> u64 { g.lookup.lookup(top_folder(file)) ?? g.names.len() - 1u64 }
+
+/// Whether any file comes or goes between two commits.
+pub fn Growth.differs(g: Growth, a: u64, b: u64) -> bool {
+    for i in (std.num.min(a, b) + 1u64)..=std.num.max(a, b) {
+        if !g.steps[i].is_empty() { return true }
+    }
+    false
+}
+
+@derive(Copy)
+priv struct Tally {
+    files: u64 = 0
+    commits: u64 = 0
+}
+
+/// Ranks folders that still exist before deleted ones, and then by activity.
+priv fn Tally.beats(a: Tally, b: Tally) -> bool {
+    if (a.files > 0u64) != (b.files > 0u64) { return a.files > 0u64 }
+    a.files + a.commits * 2u64 > b.files + b.commits * 2u64
+}
+
+/// Counts the files and commits of each top-level folder. Root files count under an empty name.
+priv fn tally_folders(ds: RepoDataset) -> Map<str, Tally> {
+    let tally = Map.new<str, Tally>()
+    for path in ds.tracked { tally.update_or_insert(top_folder(path), { => Tally { files: 1u64 } }, { mut t => t.files += 1u64 }) }
+    for dir in ds.counts {
+        let name = if dir.path.contains("/") { top_folder(dir.path) } else { dir.path.clone() }
+        tally.update_or_insert(name, { => Tally { files: dir.count } }, { mut t => t.files += dir.count })
+    }
+    for ev in ds.events {
+        let seen = Set.new<str>()
+        for path in ev.files {
+            let name = top_folder(path)
+            if seen.insert(name.clone()) { tally.update_or_insert(name, { => Tally { commits: 1u64 } }, { mut t => t.commits += 1u64 }) }
+        }
+    }
+    tally
+}
+
+priv fn busiest_folders(tally: Map<str, Tally>) -> Vec<str> {
+    let best: Vec<(str, Tally)> = []
+    for name in tally.keys_view() {
+        if name.is_empty() { continue }
+        best.insert_top_k((name.clone(), tally.lookup(name) ?? Tally {}), MAX_ARTERIES) { a, b => a.1.beats(b.1) }
+    }
+    [folder.0.clone() for folder in best]
+}
+
+@derive(Copy)
+priv struct Home {
+    at: Spot
+    alive: bool
+}
+
+priv struct Planner {
+    lookup: Map<str, u64>
+    homes: Map<str, Home>
+    dots: Vec<u64>
+    /// Dots that lost their file. The next file in the cluster takes the latest one.
+    free: Vec<Vec<u64>>
+}
+
+priv fn Planner.next_dot(mut p: Planner, cluster: u64) -> u64 {
+    let used = p.dots[cluster]
+    p.free[cluster].pop() catch {
+        std.NotFound {} => {
+            p.dots[cluster] = used + 1u64
+            if cluster == p.dots.len() - 1u64 { used % MAX_RIM_DOTS } else { used }
+        }
+    }
+}
+
+/// Makes a file exist or not, and records a step when that changes anything.
+priv fn Planner.set(mut p: Planner, path: str, alive: bool, mut steps: Vec<Step>) {
+    let known = p.homes.lookup(path)
+    if known is .Some(home) {
+        if home.alive == alive { return }
+    }
+    let at = if alive {
+        let .Some(cluster) = p.lookup.lookup(top_folder(path)) else { return }
+        Spot { cluster, dot: p.next_dot(cluster) }
+    } else {
+        let .Some(home) = known else { return }
+        p.free[home.at.cluster].push(home.at.dot)
+        home.at
+    }
+    p.homes.insert(path.clone(), Home { at, alive })
+    steps.push(Step { at, born: alive })
+}
+
+/// Finds the files that exist before the first commit. Those are the files that no commit adds before it touches them.
+priv fn Planner.start(mut p: Planner, ds: RepoDataset) -> Vec<Step> {
+    let before: Vec<Step> = []
+    let touched = Set.new<str>()
+    for ev in ds.events {
+        for i in 0u64..ev.files.len() {
+            if touched.insert(ev.files[i].clone()) && ev.change(i) != .Added { p.set(ev.files[i], true, mut before) }
+        }
+    }
+    for path in ds.tracked {
+        if !touched.contains(path) { p.set(path, true, mut before) }
+    }
+    before
+}
+
+/// Applies one commit. Deleted files go first, so a renamed file keeps its dot.
+priv fn Planner.commit(mut p: Planner, ev: CommitEvent) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    for deleted in [true, false] {
+        for i in 0u64..ev.files.len() {
+            if (ev.change(i) == .Deleted) == deleted { p.set(ev.files[i], !deleted, mut steps) }
+        }
+    }
+    steps
+}
+
+/// Corrects what a merge left out. Bloodline compares a merge only with its first parent, so work that the merge drops from a branch would live on.
+priv fn Planner.settle(mut p: Planner, tracked: [str], mut steps: Vec<Step>) {
+    let now = Set.new<str>()
+    for path in tracked { now.insert(path.clone()) }
+    let dropped = [path.clone() for path in p.homes.keys_view() if !now.contains(path)]
+    for path in dropped { p.set(path, false, mut steps) }
+    for path in tracked { p.set(path, true, mut steps) }
+}
+
+pub fn plan_growth(ds: RepoDataset) -> Growth {
+    let tally = tally_folders(ds)
+    let names = if ds.is_demo { [slot.0.clone() for slot in demo_templates() if !slot.0.is_empty()] } else { busiest_folders(tally) }
+    names.push("")
+    let lookup = Map.new<str, u64>()
+    for i in 0u64..names.len() { lookup.insert(names[i].clone(), i) }
+    let stats = [tally.lookup(name) ?? Tally {} for name in names]
+    let heart = names.len() - 1u64
+
+    let plan = Planner { lookup: lookup.clone(), homes: Map.new<str, Home>(), dots: Vec.filled<u64>(names.len(), 0u64), free: [[] for _ in names] }
+    let before: Vec<Step> = []
+    let steps: Vec<Vec<Step>> = []
+    let spots: Vec<Vec<Option<Spot>>> = []
+    if ds.is_demo {
+        for i in 0u64..names.len() {
+            for _ in 0u64..stats[i].files { before.push(Step { at: Spot { cluster: i, dot: plan.next_dot(i) }, born: true }) }
+        }
+        steps = [[] for _ in ds.events]
+    } else {
+        before = plan.start(ds)
+        for i in 0u64..ds.events.len() {
+            let row = plan.commit(ds.events[i])
+            if i == ds.events.len() - 1u64 { plan.settle(ds.tracked.view_of(), mut row) }
+            steps.push(row)
+            spots.push([plan.homes.lookup(path).map { move home => home.at } for path in ds.events[i].files])
+        }
+    }
+    plan.dots[heart] = std.num.min(plan.dots[heart], MAX_RIM_DOTS)
+    Growth { names, lookup, commits: [s.commits for s in stats], dots: plan.dots, before, steps, spots }
+}

@@ -73,15 +73,6 @@ pub fn top_folder(file: str) -> str {
     s.clone()
 }
 
-/// Second-level subfolder name ("" when directly under top folder).
-pub fn sub_folder(path: str) -> str {
-    let idx = path.find("/") catch { std.NotFound {} => return "" }
-    let rest: view str = path[(idx + 1u64)..path.len()]
-    let idx2 = rest.find("/") catch { std.NotFound {} => return rest.to_owned() }
-    let s: str = rest[0u64..idx2]
-    s.clone()
-}
-
 /// Formats an integer with US comma separators (e.g. 1234 -> "1,234").
 pub fn format_commas(n: u64) -> str {
     let raw = std.text.show<u64>(n)

@@ -2,9 +2,7 @@
 
 ## Next
 
-- [ ] Let the body grow through the whole history. A folder sprouts with its first file, thickens as files arrive, and withers when they are deleted. The window needs a way to redraw only the folders a commit touches so playback stays fast.
 - [ ] Load every commit instead of the latest 100. Group commits in the waveform when they no longer fit, and add a speed that plays the whole history in 30 seconds.
-- [ ] Decide what a dot means. Small folders get extra dots today, so this repository shows 224 folder dots for 12 files in subfolders. The proposal is one dot for each real file, although small repositories then look barer.
 - [ ] Export a clip with `--film out.mp4`, encoded by `ffmpeg`, without opening a window.
 - [ ] Click a folder to go inside it. The folder becomes the heart, and its subfolders become the arteries.
 - [ ] Show the file, last commit, and author when the pointer is over any dot. Only lit dots respond today.

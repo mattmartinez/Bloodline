@@ -1,0 +1,513 @@
+/// The still picture of the body. Shapes are worked out once for the whole history, and each commit only decides which of them show.
+namespace bloodline
+
+/// Arteries thicken in this many steps, so most commits redraw only the folder at the end of one.
+priv const GROWTH_STEPS: f64 = 8.0
+
+pub struct Body {
+    /// The body as it is after commit `at`.
+    pub plate: Canvas
+    pub at: u64
+    /// The background, which no commit changes.
+    pub ground: Canvas
+    pub clusters: Vec<Cluster>
+    pub sparks: Vec<AmbientSpark>
+    pub heart_rng: Rng
+}
+
+/// Drawing one more box costs about as much as drawing this many pixels.
+priv const BOX_COST: i64 = 30000i64
+
+/// What one step through the history changed.
+pub struct Change {
+    /// Boxes to redraw. They can overlap.
+    pub parts: Vec<PixBox> = []
+    pub clusters: Vec<u64> = []
+}
+
+/// Adds a box to redraw. Boxes join where one bigger box is less work than two.
+priv fn Change.add(mut change: Change, part: PixBox) {
+    if part.is_empty() { return }
+    for i in 0u64..change.parts.len() {
+        let both = change.parts[i].join(part)
+        if both.area() < change.parts[i].area() + part.area() + BOX_COST {
+            let _ = change.parts.swap_remove(i) ?? part
+            change.add(both)
+            return
+        }
+    }
+    change.parts.push(part)
+}
+
+/// How grown the folder is, from 0 when it is empty to 1 when it holds the most files it ever does.
+pub fn Cluster.fullness(cl: Cluster) -> f64 {
+    if cl.file_count == 0u64 { return 0.0 }
+    std.f64.ceil(GROWTH_STEPS * std.f64.sqrt(cl.file_count.to_f64() / cl.alive.len().to_f64())) / GROWTH_STEPS
+}
+
+/// Which hubs show. A hub shows while one of its files exists. A tiny folder also has hubs that never get a file, and those fill out with the artery.
+priv fn Cluster.hubs_in_use(cl: Cluster) -> Vec<bool> {
+    if cl.hubs.is_empty() { return [] }
+    let full = cl.fullness()
+    let used = [h >= cl.dots.len() && h.to_f64() < full * cl.hubs.len().to_f64() for h in 0u64..cl.hubs.len()]
+    for i in 0u64..cl.dots.len() {
+        if cl.alive[i] > 0u64 { used[cl.dots[i].hub] = true }
+    }
+    used
+}
+
+/// Folders 8 to 12 fork off the artery of a bigger folder.
+priv fn artery_path(clusters: [Cluster], idx: u64, m: UiMetrics, mut rng: Rng) -> Vec<Pt> {
+    let origin = Pt { x: m.origin_x, y: m.origin_y }
+    let cl = clusters[idx]
+    let end = Pt { x: cl.x, y: cl.y }
+    let direct = make_river(origin, end, cl.k, cl.l, 4.1, mut rng)
+    if idx < 8u64 { return direct }
+    let parents: [u64; 5] = [3u64, 1u64, 3u64, 2u64, 0u64]
+    let parent = clusters[parents[idx - 8u64]]
+    let trunk = make_river(origin, Pt { x: parent.x, y: parent.y }, parent.k, parent.l, 3.0, mut rng)
+    let split = if idx == 8u64 { 19u64 } else { 32u64 }
+    let path = [trunk[i] for i in 0u64..split]
+    path.append_copy(make_river(trunk[split], end, cl.k * 0.5, cl.l * 0.5, 2.0, mut rng))
+    path
+}
+
+priv fn shape_hairlines(mut cl: Cluster, mut rng: Rng) {
+    for _ in 0u64..(if cl.idx <= 7u64 { 22u64 } else { 0u64 }) {
+        let z = (rng.next() - 0.5) * (if cl.idx < 5u64 { 103.0 } else { 47.0 })
+        let r1 = rng.next()
+        let r2 = rng.next()
+        let path = make_river(cl.path[0u64], cl.path[cl.path.len() - 1u64], cl.k + z, cl.l - z * r1 * 2.0, r2 * 9.0, mut rng)
+        let alpha = 0.07 + rng.next() * 0.26
+        let width = 0.4 + rng.next() * 0.83
+        let specks: Vec<Speck> = []
+        for _ in 0u64..19u64 {
+            let on = sample_path(path.view_of(), rng.next())
+            let x = on.x + (rng.next() - 0.5) * 8.0
+            let y = on.y + (rng.next() - 0.5) * 8.0
+            specks.push(Speck { at: Pt { x, y }, r: rng.next() * 1.35 })
+        }
+        cl.hairlines.push(Hairline { path, alpha, width, specks })
+    }
+}
+
+priv fn shape_twigs(mut cl: Cluster, mut rng: Rng, mut sparks: Vec<AmbientSpark>) {
+    let count = if cl.idx < 5u64 { 17u64 } else { 6u64 }
+    for j in 0u64..count {
+        let t = rng.next() * 0.83
+        let start = sample_path(cl.path.view_of(), t)
+        let end = sample_path(cl.path.view_of(), t + 0.22)
+        let dx = end.x - start.x
+        let dy = end.y - start.y
+        let side = if rng.next() < 0.5 { -1.0 } else { 1.0 }
+        let spin = side * (rng.next() * 0.68 + 0.05)
+        let cs = std.f64.cos(spin)
+        let sn = std.f64.sin(spin)
+        let tip = Pt { x: start.x + dx * cs - dy * sn, y: start.y + dx * sn + dy * cs }
+        let k = side * rng.next() * 16.0
+        let l = -side * rng.next() * 8.0
+        let path = make_river(start, tip, k, l, 1.4, mut rng)
+        let width = rng.next() * 2.6 + 0.6
+        let tip_r = rng.next() * 2.0 + 0.55
+        if j % 3u64 == 0u64 {
+            let phase = rng.next()
+            let speed_u = rng.next()
+            sparks.push(AmbientSpark { path: path.clone(), phase, speed_u, cluster: cl.idx, from: j.to_f64() / count.to_f64() })
+        }
+        cl.twigs.push(Twig { path, tip, width, tip_r })
+    }
+    for j in 0u64..10u64 {
+        let phase = rng.next()
+        let speed_u = rng.next()
+        sparks.push(AmbientSpark { path: cl.path.clone(), phase, speed_u, cluster: cl.idx, from: j.to_f64() / 10.0 })
+    }
+}
+
+priv fn shape_hubs(mut cl: Cluster, mut rng: Rng, mut sparks: Vec<AmbientSpark>) {
+    let count = clamp_f64(std.f64.round(std.f64.sqrt(cl.alive.len().to_f64()) * 0.58), 4.0, 35.0)
+    let phase = rng.next() * TAU
+    for h in 0u64..count.to_u64() {
+        let a = h.to_f64() * 2.399963 + phase
+        let rad = cl.r * (0.21 + 0.79 * std.f64.sqrt(h.to_f64() / count)) * (0.84 + rng.next() * 0.34)
+        let at = Pt { x: cl.x + rad * std.f64.cos(a), y: cl.y + rad * std.f64.sin(a) * 0.84 }
+        let r = cl.r / std.f64.sqrt(count) * (rng.next() * 0.5 + 0.7)
+        let start = sample_path(cl.path.view_of(), 0.77 + rng.next() * 0.22)
+        let k = (rng.next() - 0.5) * rad * 0.71
+        let l = (rng.next() - 0.5) * rad * 0.58
+        let branch = make_river(start, at, k, l, 1.6, mut rng)
+        let width = 1.3 + rng.next() * 2.3
+        let vessels: Vec<Vec<Pt>> = []
+        for _ in 0u64..5u64 {
+            let ang = a + (rng.next() - 0.5) * 4.0
+            let dist = r * (rng.next() * 0.95 + 0.35)
+            let from = sample_path(branch.view_of(), 0.69 + rng.next() * 0.28)
+            let to = Pt { x: at.x + dist * std.f64.cos(ang), y: at.y + dist * std.f64.sin(ang) }
+            let vk = rng.next() * 10.0 - 5.0
+            let vl = rng.next() * 12.0 - 6.0
+            vessels.push(make_river(from, to, vk, vl, 1.2, mut rng))
+        }
+        let tone = rng.next()
+        let spark_phase = rng.next()
+        let speed_u = rng.next()
+        sparks.push(AmbientSpark { path: branch.clone(), phase: spark_phase, speed_u, cluster: cl.idx, hub: .Some(h) })
+        cl.hubs.push(Hub { at, r, tone, node_r: 0.0, width, branch, vessels })
+    }
+}
+
+priv fn shape_dots(mut cl: Cluster, mut rng: Rng) {
+    for i in 0u64..cl.alive.len() {
+        let hub = i % cl.hubs.len()
+        let center = cl.hubs[hub].at
+        let ang = i.to_f64() * 2.39996 + rng.next() * 0.57
+        let dist = cl.hubs[hub].r * (0.1 + std.f64.pow(rng.next(), 0.63) * 1.29)
+        let at = Pt { x: center.x + dist * std.f64.cos(ang), y: center.y + dist * std.f64.sin(ang) * 0.93 }
+        let ru = rng.next()
+        let size = 0.54 + ru * ru * ru * 2.34 + (if cl.idx > 4u64 { 0.54 } else { 0.0 })
+        cl.dots.push(Dot { at, size, bright: rng.next(), hub })
+    }
+    for hub in mut cl.hubs { hub.node_r = rng.next() * 2.0 + 1.8 }
+}
+
+priv fn draw_ground(mut c: Canvas, m: UiMetrics, mut rng: Rng) {
+    let unit = m.scene_scale * m.scale
+    let op = to_pix(m, m.origin_x, m.origin_y)
+    c.fill_bg(9u8, 6u8, 7u8)
+    c.glow_px(op.x, op.y, 674.0 * unit, 67.0, 5.0, 16.0, 0.46)
+    for _ in 0u64..15000u64 {
+        let x = rng.next() * 1400.0 - 60.0
+        let y = rng.next() * 980.0 - 140.0
+        let u = rng.next()
+        let v = rng.next()
+        let p = to_pix(m, x, y)
+        c.disk_px(p.x, p.y, (0.17 + u * u * u * u * u * 1.35) * unit, 235.0, 50.0, 62.0, 0.04 + 0.38 * v * v * v)
+    }
+    for _ in 0u64..250u64 {
+        let x = rng.next() * 1280.0
+        let y = rng.next() * 760.0
+        let u = rng.next()
+        let alpha = rng.next() * 0.35
+        let p = to_pix(m, x, y)
+        c.glow_px(p.x, p.y, (2.0 + u * u * 14.0) * unit, 245.0, 20.0, 42.0, alpha)
+    }
+}
+
+priv fn draw_artery(mut c: Canvas, m: UiMetrics, cl: Cluster) {
+    let full = cl.fullness()
+    if full == 0.0 { return }
+    let unit = m.scene_scale * m.scale
+    let center = to_pix(m, cl.x, cl.y)
+    c.glow_px(center.x, center.y, cl.r * 1.68 * unit, 134.0, 6.0, 25.0, 0.22)
+
+    for i in 0u64..std.f64.ceil(cl.hairlines.len().to_f64() * full).to_u64() {
+        let line = cl.hairlines[i]
+        c.polyline_px(pts_to_pix(m, line.path.view_of()).view_of(), line.width * unit, 213.0, 17.0, 39.0, line.alpha, HeartMask.none())
+        for speck in line.specks {
+            let p = to_pix(m, speck.at.x, speck.at.y)
+            c.disk_px(p.x, p.y, speck.r * unit, 255.0, 53.0, 64.0, 0.55)
+        }
+    }
+    for i in 0u64..std.f64.ceil(cl.twigs.len().to_f64() * full).to_u64() {
+        let twig = cl.twigs[i]
+        c.taper_px(pts_to_pix(m, twig.path.view_of()).view_of(), twig.width * unit, 164.0, 18.0, 41.0, 1.0)
+        let p = to_pix(m, twig.tip.x, twig.tip.y)
+        c.disk_px(p.x, p.y, twig.tip_r * unit, 244.0, 66.0, 83.0, 1.0)
+    }
+
+    let widest = if cl.idx < 2u64 { 13.0 } else if cl.idx < 5u64 { 7.0 } else if cl.idx < 8u64 { 4.0 } else { 1.6 }
+    let width = widest * (1.0 - 0.7 * (1.0 - full))
+    let path = pts_to_pix(m, cl.path.view_of())
+    let n = path.len().to_f64()
+    let shadow_radii = [width * 1.3 * unit * (1.0 - 0.82 * i.to_f64() / n) * 0.5 for i in 0u64..path.len()]
+    c.polyline_shadow_px(path.view_of(), shadow_radii.view_of(), 10.0 * unit, 253.0, 6.0, 41.0, 0.72, HeartMask.none())
+    c.taper_px(path.view_of(), width * 1.3 * unit, 148.0, 8.0, 32.0, 1.0)
+    c.taper_px(path.view_of(), width * unit, 223.0, 11.0, 44.0, 1.0)
+    c.taper_px(path.view_of(), width * 0.42 * unit, 255.0, 59.0, 69.0, 1.0)
+    c.polyline_px(path.view_of(), 0.48 * unit, 255.0, 113.0, 79.0, 1.0, HeartMask.none())
+}
+
+priv fn dot_color(bright: f64, tone: f64) -> (f64, f64, f64) {
+    if bright > 0.963 { return (255.0, 230.0, 204.0) }
+    if bright > 0.84 { return (255.0, 154.0, 138.0) }
+    if tone > 0.8 { return (255.0, 74.0, 81.0) }
+    if bright > 0.45 { return (255.0, 36.0, 59.0) }
+    (191.0, 13.0, 39.0)
+}
+
+priv fn draw_dot(mut c: Canvas, m: UiMetrics, dot: Dot, hub: Hub) {
+    let unit = m.scene_scale * m.scale
+    let p = to_pix(m, dot.at.x, dot.at.y)
+    if dot.bright > 0.75 || dot.size > 2.0 { c.glow_px(p.x, p.y, dot.size * 4.3 * unit, 255.0, 21.0, 43.0, 0.42) }
+    if dot.size > 2.35 {
+        let from = to_pix(m, hub.at.x, hub.at.y)
+        c.segment_px(from.x, from.y, p.x, p.y, 0.65 * unit, 250.0, 70.0, 88.0, 0.396, false, HeartMask.none())
+    }
+    let (r, g, b) = dot_color(dot.bright, hub.tone)
+    c.disk_px(p.x, p.y, dot.size * unit, r, g, b, 1.0)
+    if dot.size > 2.35 {
+        let shine = to_pix(m, dot.at.x - 0.42, dot.at.y - 0.4)
+        c.disk_px(shine.x, shine.y, dot.size * 0.46 * unit, 255.0, 181.0, 153.0, 1.0)
+    }
+}
+
+priv fn draw_branch(mut c: Canvas, m: UiMetrics, hub: Hub) {
+    let unit = m.scene_scale * m.scale
+    let branch = pts_to_pix(m, hub.branch.view_of())
+    c.taper_px(branch.view_of(), hub.width * unit, 224.0, 21.0, 46.0, 0.74)
+    c.polyline_px(branch.view_of(), 0.66 * unit, 255.0, 53.0, 75.0, 0.467, HeartMask.none())
+    for vessel in hub.vessels { c.polyline_px(pts_to_pix(m, vessel.view_of()).view_of(), 0.67 * unit, 179.0, 29.0, 50.0, 0.667, HeartMask.none()) }
+    let p = to_pix(m, hub.at.x, hub.at.y)
+    c.glow_px(p.x, p.y, hub.r * 1.7 * unit, 231.0, 9.0, 34.0, 0.29)
+}
+
+priv fn draw_node(mut c: Canvas, m: UiMetrics, hub: Hub) {
+    let unit = m.scene_scale * m.scale
+    let p = to_pix(m, hub.at.x, hub.at.y)
+    c.glow_px(p.x, p.y, 19.0 * unit, 255.0, 33.0, 33.0, 0.85)
+    c.disk_px(p.x, p.y, (hub.node_r + 0.8) * unit, 255.0, 32.0, 56.0, 1.0)
+    c.disk_px(p.x, p.y, hub.node_r * 0.78 * unit, 255.0, 224.0, 207.0, 1.0)
+}
+
+priv fn draw_folder(mut c: Canvas, m: UiMetrics, cl: Cluster) {
+    if cl.file_count == 0u64 { return }
+    let unit = m.scene_scale * m.scale
+    let used = cl.hubs_in_use()
+    for h in 0u64..cl.hubs.len() {
+        if used[h] { draw_branch(mut c, m, cl.hubs[h]) }
+    }
+    for i in 0u64..cl.dots.len() {
+        if cl.alive[i] > 0u64 { draw_dot(mut c, m, cl.dots[i], cl.hubs[cl.dots[i].hub]) }
+    }
+    for h in 0u64..cl.hubs.len() {
+        if used[h] { draw_node(mut c, m, cl.hubs[h]) }
+    }
+    let center = to_pix(m, cl.x, cl.y)
+    c.glow_px(center.x, center.y, 27.0 * unit, 255.0, 50.0, 44.0, 0.9)
+    c.disk_px(center.x, center.y, 5.0 * unit, 255.0, 37.0, 52.0, 1.0)
+    c.disk_px(center.x, center.y, 3.3 * unit, 255.0, 241.0, 223.0, 1.0)
+}
+
+/// Spreads the root files around the heart's rim.
+priv fn shape_rim(mut heart: Cluster, m: UiMetrics) {
+    for i in 0u64..heart.alive.len() {
+        let ang = TAU * i.to_f64() / heart.alive.len().to_f64()
+        let at = Pt { x: m.origin_x + 0.81 * m.heart_r * std.f64.cos(ang), y: m.origin_y + 0.81 * m.heart_r * std.f64.sin(ang) }
+        heart.dots.push(Dot { at, size: 1.8 })
+    }
+}
+
+priv fn draw_rim_dot(mut c: Canvas, m: UiMetrics, dot: Dot) {
+    let p = to_pix(m, dot.at.x, dot.at.y)
+    c.disk_px(p.x, p.y, dot.size * m.scene_scale * m.scale, 255.0, 177.0, 160.0, 1.0)
+}
+
+priv fn draw_heart(mut c: Canvas, m: UiMetrics, heart: Cluster, seed: Rng) {
+    let rng = seed
+    let unit = m.scene_scale * m.scale
+    let op = to_pix(m, m.origin_x, m.origin_y)
+    c.glow_px(op.x, op.y, 155.0 * unit, 246.0, 0.0, 24.0, 0.6)
+    for _ in 0u64..780u64 {
+        let ang = rng.next() * TAU
+        let ru = rng.next()
+        let rad = 48.0 + ru * ru * 66.0
+        let size = 0.3 + rng.next() * 1.21
+        let p = to_pix(m, m.origin_x + rad * std.f64.cos(ang), m.origin_y + rad * std.f64.sin(ang))
+        c.disk_px(p.x, p.y, size * unit, 255.0, 55.0, 64.0, rng.next() * 0.86)
+    }
+    c.ruby_sphere_px(op.x, op.y, m.heart_r * unit, unit, 18.0 * unit)
+    for _ in 0u64..900u64 {
+        let ang = rng.next() * TAU
+        let rad = std.f64.pow(rng.next(), 0.31) * m.heart_r
+        let size = 0.22 + rng.next() * 0.97
+        let p = to_pix(m, m.origin_x + rad * std.f64.cos(ang), m.origin_y + rad * std.f64.sin(ang))
+        c.disk_px(p.x, p.y, size * unit, 255.0, 111.0, 104.0, rng.next() * 0.66)
+    }
+    for i in 0u64..heart.dots.len() {
+        if heart.alive[i] > 0u64 { draw_rim_dot(mut c, m, heart.dots[i]) }
+    }
+    c.blood_drop_px(op.x, op.y, (m.heart_r / 46.0) * unit, 255.0, 244.0, 233.0, 16.0 * unit, 255.0, 54.0, 69.0)
+}
+
+/// Gives every file of the demo a random dot in its folder. Files share dots once a folder runs out.
+priv fn scatter_files(ds: RepoDataset, growth: Growth, mut rng: Rng) -> Vec<Vec<Option<Spot>>> {
+    let free = [[dot for dot in 0u64..count] for count in growth.dots]
+    let heart = growth.names.len() - 1u64
+    let on_rim = 0u64
+    let shared = 0u64
+    let homes = Map.new<str, Spot>()
+    for ev in ds.events {
+        for path in ev.files {
+            let cluster = growth.cluster_of(path)
+            let dots = growth.dots[cluster]
+            if homes.contains(path) || dots == 0u64 || (cluster == heart && path.contains("/")) { continue }
+            let dot = if cluster == heart {
+                on_rim += 1u64
+                (on_rim - 1u64) % dots
+            } else if free[cluster].is_empty() {
+                shared += 1u64
+                shared % dots
+            } else {
+                free[cluster].remove(std.f64.floor(rng.next() * free[cluster].len().to_f64()).to_u64()) ?? 0u64
+            }
+            homes.insert(path.clone(), Spot { cluster, dot })
+        }
+    }
+    [[homes.lookup(path) for path in ev.files] for ev in ds.events]
+}
+
+pub fn Body.new(ds: RepoDataset, mut growth: Growth, m: UiMetrics, commit: u64) -> Body {
+    let rng = Rng.new(79u32)
+    let ground = Canvas.new(m.pix_w, m.pix_h)
+    draw_ground(mut ground, m, mut rng)
+    let clusters = build_clusters(growth, m.compact_canvas)
+    let sparks: Vec<AmbientSpark> = []
+    let folders = clusters.len() - 1u64
+    for step in 0u64..folders {
+        let i = folders - 1u64 - step
+        clusters[i].path = artery_path(clusters.view_of(), i, m, mut rng)
+        shape_hairlines(mut clusters[i], mut rng)
+        shape_twigs(mut clusters[i], mut rng, mut sparks)
+    }
+    for i in 0u64..folders {
+        shape_hubs(mut clusters[i], mut rng, mut sparks)
+        shape_dots(mut clusters[i], mut rng)
+    }
+    shape_rim(mut clusters[folders], m)
+    if ds.is_demo { growth.spots = scatter_files(ds, growth, mut rng) }
+
+    measure(m, mut clusters, rng)
+    let body = Body { plate: ground.clone(), at: 0u64, ground, clusters, sparks, heart_rng: rng }
+    for step in growth.before { body.apply(step, true) }
+    if !growth.steps.is_empty() {
+        for step in growth.steps[0u64] { body.apply(step, true) }
+    }
+    body.step_to(growth, commit)
+    let everything = body.ground.clip
+    body.paint(m, everything)
+    body
+}
+
+/// Finds which pixels every part can cover, by drawing it on a canvas without pixels.
+priv fn measure(m: UiMetrics, mut clusters: Vec<Cluster>, heart_rng: Rng) {
+    let scout = Canvas { w: m.pix_w, h: m.pix_h, px: [], clip: PixBox {} }
+    let heart = clusters.len() - 1u64
+    for i in 0u64..clusters.len() {
+        let dots = clusters[i].alive.len()
+        clusters[i].alive = Vec.filled<u64>(dots, 1u64)
+        clusters[i].file_count = dots
+        for h in 0u64..clusters[i].hubs.len() {
+            draw_branch(mut scout, m, clusters[i].hubs[h])
+            draw_node(mut scout, m, clusters[i].hubs[h])
+            clusters[i].hubs[h].covers = scout.take_reach()
+        }
+        for d in 0u64..dots {
+            let dot = clusters[i].dots[d]
+            if i == heart { draw_rim_dot(mut scout, m, dot) } else { draw_dot(mut scout, m, dot, clusters[i].hubs[dot.hub]) }
+            clusters[i].dots[d].covers = scout.take_reach()
+        }
+        if i == heart {
+            draw_heart(mut scout, m, clusters[i], heart_rng)
+        } else {
+            draw_artery(mut scout, m, clusters[i])
+            clusters[i].artery_covers = scout.take_reach()
+            draw_folder(mut scout, m, clusters[i])
+        }
+        clusters[i].covers = scout.take_reach()
+        clusters[i].alive = Vec.filled<u64>(dots, 0u64)
+        clusters[i].file_count = 0u64
+    }
+}
+
+priv fn Body.apply(mut b: Body, step: Step, forward: bool) {
+    let cl = step.at.cluster
+    if step.born == forward {
+        b.clusters[cl].alive[step.at.dot] += 1u64
+        b.clusters[cl].file_count += 1u64
+    } else {
+        b.clusters[cl].alive[step.at.dot] -= 1u64
+        b.clusters[cl].file_count -= 1u64
+    }
+}
+
+/// Adds and removes files until the body is as it was after `commit`, without drawing.
+priv fn Body.step_to(mut b: Body, growth: Growth, commit: u64) {
+    while b.at < commit {
+        b.at += 1u64
+        for step in growth.steps[b.at] { b.apply(step, true) }
+    }
+    while b.at > commit {
+        let steps = growth.steps[b.at].view_of()
+        for i in 0u64..steps.len { b.apply(steps[steps.len - 1u64 - i], false) }
+        b.at -= 1u64
+    }
+}
+
+/// Redraws one box of the plate. Shapes that overlap keep their order, so the result is the same as a full redraw.
+priv fn Body.paint(mut b: Body, m: UiMetrics, part: PixBox) {
+    b.plate.copy_box(b.ground, part)
+    b.plate.clip = part
+    let folders = b.clusters.len() - 1u64
+    for step in 0u64..folders {
+        let i = folders - 1u64 - step
+        if !part.overlap(b.clusters[i].artery_covers).is_empty() { draw_artery(mut b.plate, m, b.clusters[i]) }
+    }
+    for i in 0u64..folders {
+        if !part.overlap(b.clusters[i].covers).is_empty() { draw_folder(mut b.plate, m, b.clusters[i]) }
+    }
+    if !part.overlap(b.clusters[folders].covers).is_empty() { draw_heart(mut b.plate, m, b.clusters[folders], b.heart_rng) }
+    b.plate.clip = b.ground.clip
+}
+
+/// Everything about a cluster that changes how it looks.
+priv struct Look {
+    full: f64
+    hubs: Vec<bool>
+    alive: Vec<u64>
+}
+
+priv fn Cluster.look(cl: Cluster) -> Look { Look { full: cl.fullness(), hubs: cl.hubs_in_use(), alive: cl.alive.clone() } }
+
+/// The boxes where a cluster looks different than before.
+priv fn Cluster.changed_parts(cl: Cluster, was: Look) -> Vec<PixBox> {
+    let now = cl.look()
+    let parts: Vec<PixBox> = []
+    if now.full != was.full { parts.push(cl.artery_covers) }
+    if (now.full == 0.0) != (was.full == 0.0) {
+        parts.push(cl.covers)
+        return parts
+    }
+    for h in 0u64..cl.hubs.len() {
+        if now.hubs[h] != was.hubs[h] { parts.push(cl.hubs[h].covers) }
+    }
+    for i in 0u64..cl.dots.len() {
+        if (now.alive[i] == 0u64) != (was.alive[i] == 0u64) { parts.push(cl.dots[i].covers) }
+    }
+    parts
+}
+
+/// Shows the body as it was after `commit`, and redraws only what differs.
+pub fn Body.show(mut b: Body, m: UiMetrics, growth: Growth, commit: u64) -> Change {
+    let before = [cl.look() for cl in b.clusters]
+    b.step_to(growth, commit)
+    let change = Change {}
+    for i in 0u64..before.len() {
+        let parts = b.clusters[i].changed_parts(before[i])
+        if !parts.is_empty() { change.clusters.push(i) }
+        for part in parts { change.add(part.overlap(b.ground.clip)) }
+    }
+    for part in change.parts { b.paint(m, part) }
+    change
+}
+
+/// One entry for each spark, true while its vessel shows.
+pub fn Body.living_sparks(b: Body) -> Vec<bool> {
+    let full = [cl.fullness() for cl in b.clusters]
+    let hubs = [cl.hubs_in_use() for cl in b.clusters]
+    let out: Vec<bool> = Vec.with_capacity<bool>(b.sparks.len())
+    for spark in b.sparks {
+        out.push(match spark.hub {
+            .Some(h) => hubs[spark.cluster][h]
+            .None => full[spark.cluster] > spark.from
+        })
+    }
+    out
+}
