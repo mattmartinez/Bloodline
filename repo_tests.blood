@@ -71,6 +71,36 @@ test "the oldest commit of a shallow clone touches no files" {
     }
 }
 
+test "a commit records what it does to each file, and the latest body holds the files of the tree" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodline-growth")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        git(dir, ["init", "-q", "-b", "main"])?
+        write_file(dir, "src/a.blood", "a long enough file to be seen as renamed")?
+        write_file(dir, "src/b.blood", "b")?
+        commit_all(dir, "first")?
+        std.sys.Fs.make_dir_all(tmp.join("lib")?)?
+        git(dir, ["mv", "src/a.blood", "lib/c.blood"])?
+        write_file(dir, "src/b.blood", "changed")?
+        commit_all(dir, "rename and change")?
+        git(dir, ["checkout", "-q", "-b", "side"])?
+        write_file(dir, "side/dropped.blood", "x")?
+        commit_all(dir, "side work")?
+        git(dir, ["checkout", "-q", "main"])?
+        commit_all(dir, "main work")?
+        git(dir, ["merge", "-q", "-s", "ours", "side", "-m", "merge, but drop the side work"])?
+
+        let ds = load_git_repo(dir)?
+        assert ds.events[0u64].changes == [.Added, .Added]
+        assert ds.events[1u64].files == ["lib/c.blood", "src/a.blood", "src/b.blood"]
+        assert ds.events[1u64].changes == [.Added, .Deleted, .Modified]
+        assert ds.tracked == ["lib/c.blood", "src/b.blood"]
+        assert folder_sizes(ds, ds.events.len() - 2u64) == ["lib:1", "side:1", "src:1"]
+        assert folder_sizes(ds, ds.events.len() - 1u64) == ["lib:1", "src:1"]
+    }
+}
+
 test "a missing folder inside a repository is an error, not the repository around it" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
         let tmp = std.r#test.TempDir.with_prefix("bloodline-typo")?
@@ -117,8 +147,7 @@ test "a folder that holds only submodules keeps its artery" {
         git(dir, ["commit", "-q", "-m", "add fmt"])?
         let ds = load_git_repo(dir)?
         assert ds.events[0u64].files == ["third_party/fmt"]
-        let (_, lookup) = build_clusters(ds, false)
-        assert lookup.contains("third_party")
+        assert plan_growth(ds).lookup.contains("third_party")
     }
 }
 

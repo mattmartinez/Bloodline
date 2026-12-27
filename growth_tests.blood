@@ -1,0 +1,160 @@
+/// Tests for how the body follows the files of each commit.
+namespace bloodline
+
+/// A history with one string for each commit: `+` adds a file, `-` deletes it, and a bare path changes it.
+priv fn history(commits: Vec<str>, tracked: Vec<str>) -> RepoDataset {
+    let events: Vec<CommitEvent> = []
+    for line in commits {
+        let files: Vec<str> = []
+        let changes: Vec<FileChange> = []
+        for word in std.text.split_whitespace(line) {
+            let kind: FileChange = if word.starts_with("+") { .Added } else if word.starts_with("-") { .Deleted } else { .Modified }
+            changes.push(kind)
+            files.push(if kind == .Modified { word.clone() } else { without_prefix(word) })
+        }
+        events.push(CommitEvent { sha: "abc1234", author: "Ada", time_utc: "00:00:00", date_label: "01 JAN 1970", subject: line.clone(), files, changes })
+    }
+    RepoDataset { owner: "o", repo: "r", branch: "main", date_label: "", is_demo: false, events, tracked: tracked.clone() }
+}
+
+priv fn without_prefix(word: str) -> str {
+    let rest: str = word[1u64..word.len()]
+    rest.clone()
+}
+
+/// The files that exist after one commit, counted for each folder. The heart has no name.
+priv fn folder_sizes(ds: RepoDataset, commit: u64) -> Vec<str> {
+    let growth = plan_growth(ds)
+    let body = Body.new(ds, mut growth, compute_metrics(400.0, 400.0, 1.0), commit)
+    let sizes = ["${cl.name}:${cl.file_count}" for cl in body.clusters if cl.file_count > 0u64]
+    sizes.sort()
+    sizes
+}
+
+test "files come with the commit that adds them and go with the one that deletes them" {
+    let ds = history(["+src/a", "+src/b +docs/x", "-src/a", "-docs/x"], ["src/b"])
+    assert folder_sizes(ds, 0u64) == ["src:1"]
+    assert folder_sizes(ds, 1u64) == ["docs:1", "src:2"]
+    assert folder_sizes(ds, 2u64) == ["docs:1", "src:1"]
+    assert folder_sizes(ds, 3u64) == ["src:1"]
+}
+
+test "a file that no commit adds was there before the first one" {
+    let ds = history(["+src/a", "README.md", "-old/b"], ["src/a", "README.md", "LICENSE"])
+    assert folder_sizes(ds, 0u64) == [":2", "old:1", "src:1"]
+    assert folder_sizes(ds, 2u64) == [":2", "src:1"]
+}
+
+test "the latest commit shows the files in its tree, even when a merge drops or keeps work" {
+    let ds = history(["+src/a", "+side/dropped", "-src/a", ""], ["src/a", "src/unseen"])
+    assert folder_sizes(ds, 1u64) == ["side:1", "src:2"]
+    assert folder_sizes(ds, 2u64) == ["side:1", "src:1"]
+    assert folder_sizes(ds, 3u64) == ["src:2"]
+}
+
+test "a renamed file keeps its dot, and a deleted file still has one to mark" {
+    let growth = plan_growth(history(["+src/a +src/b", "+src/c -src/a", "-src/b"], ["src/c"]))
+    let a = growth.spots[0u64][0u64]
+    let b = growth.spots[0u64][1u64]
+    assert a.is_some() && b.is_some() && a != b
+    assert growth.spots[1u64] == [a, a]
+    assert growth.spots[2u64] == [b]
+    assert growth.dots[growth.cluster_of("src/a")] == 2u64
+}
+
+test "root files share the dots on the rim once it is full" {
+    let files = ["f${i}" for i in 0u64..100u64]
+    let ds = history([], files)
+    ds.events.push(CommitEvent { sha: "abc1234", author: "Ada", time_utc: "", date_label: "", subject: "", files: ["f99"] })
+    let growth = plan_growth(ds)
+    assert growth.dots == [48u64]
+    assert folder_sizes(ds, 0u64) == [":100"]
+}
+
+test "a partly redrawn body looks like one drawn from scratch" {
+    let many = std.text.join(["+src/f${i}" for i in 3u64..30u64], " ")
+    let ds = history(
+        ["+docs/x README.md +src/f0 +src/f1", "+src/f2", "+lib/a +lib/b +lib/c ${many}", "+src/one", "-docs/x +LICENSE", "-lib/a -lib/b -lib/c +core/a", "-src/one", ""],
+        [],
+    )
+    let growth = plan_growth(ds)
+    let m = compute_metrics(400.0, 400.0, 1.0)
+    let drawn = [Body.new(ds, mut growth, m, i).plate.px.clone() for i in 0u64..ds.events.len()]
+    let body = Body.new(ds, mut growth, m, 0u64)
+    for commit in [1u64, 2, 3, 4, 5, 6, 7, 6, 5, 4, 3, 2, 1, 0, 7, 2] {
+        let change = body.show(m, growth, commit)
+        assert !change.parts.is_empty()
+        assert body.plate.px == drawn[commit]
+    }
+    assert body.show(m, growth, 2u64).parts.is_empty()
+}
+
+test "a glow looks the same whether it draws four pixels at a time or one" {
+    let wide = Canvas.new(97, 60)
+    let narrow = Canvas.new(97, 60)
+    wide.fill_bg(9u8, 6u8, 7u8)
+    narrow.fill_bg(9u8, 6u8, 7u8)
+    wide.glow_px(41.5, 28.5, 33.7, 231.0, 9.0, 34.0, 1.3)
+    for x in 0i32..97i32 {
+        narrow.clip = PixBox { x0: x, y0: 0, x1: x, y1: 59 }
+        narrow.glow_px(41.5, 28.5, 33.7, 231.0, 9.0, 34.0, 1.3)
+    }
+    assert wide.px == narrow.px
+    assert wide.reach == PixBox { x0: 7, y0: -6, x1: 76, y1: 63 }
+}
+
+priv fn label_names(p: Player) -> Vec<str> { [p.body.clusters[l.cluster_idx].name.clone() for l in p.labels] }
+
+test "a folder has a label and takes clicks only while it has files" {
+    provide { Host } {
+        let later = ["new${i}/a" for i in 0u64..11u64]
+        let ds = history(["+src/a", "+docs/x", "src/a", "-docs/x", "+${std.text.join(later, " +")}"], later)
+        let p = Player.new(move ds, 1280.0, 816.0, 1.0, 0u64, 0.19, false)
+        let docs = p.body.clusters[p.growth.cluster_of("docs/x")]
+        let at = Pt { x: p.m.scene_ox + docs.x * p.m.scene_scale, y: p.m.scene_oy + docs.y * p.m.scene_scale }
+        for (commit, shows, clicks) in [(0u64, false, false), (1, true, true), (2, true, true), (3, true, false), (4, false, false)] {
+            p.skip(commit.to_i64())
+            p.draw()
+            assert label_names(p).contains("docs") == shows
+            assert p.hit_cluster(at.x, at.y).is_some() == clicks
+        }
+        assert p.labels.len() == 10u64
+    }
+}
+
+test "growth follows the pulse after a step and is done after a jump" {
+    provide { Host } {
+        let p = Player.new(history(["+src/a", "+src/b src/a"], ["src/a", "src/b"]), 1280.0, 816.0, 1.0, 0u64, 0.19, false)
+        p.draw()
+        p.skip(1i64)
+        p.draw()
+        assert p.living.front.is_some()
+        assert [hit.file_idx for hit in p.active_files] == [1u64]
+        p.progress = 0.6
+        p.draw()
+        assert p.living.front.is_none()
+        assert p.active_files.len() == 2u64
+        let grown = p.frame.px.clone()
+
+        p.skip(0i64)
+        p.draw()
+        p.scrub_at(p.m.scrub_rect.x + p.m.scrub_rect.w)
+        p.draw()
+        assert p.curr == 1u64
+        assert p.living.front.is_none()
+        assert p.active_files.len() == 2u64
+        p.progress = 0.6
+        p.draw()
+        assert p.frame.px == grown
+    }
+}
+
+test "the pointer is told how many files the folder has at the commit on screen" {
+    let ds = history(["+src/a", "+src/b", "-src/a -src/b"], [])
+    let growth = plan_growth(ds)
+    let m = compute_metrics(400.0, 400.0, 1.0)
+    let body = Body.new(ds, mut growth, m, 0u64)
+    assert folder_tip(ds, body.clusters[0u64], 0u64, false) == "/src · 1 file · 3 commits · 1/3"
+    let _ = body.show(m, growth, 1u64)
+    assert folder_tip(ds, body.clusters[0u64], 1u64, true) == "/src · 2 files · 3 commits · 2/3 · pinned"
+}

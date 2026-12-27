@@ -157,52 +157,35 @@ priv fn basename_of(path: str) -> str {
     s.clone()
 }
 
-priv fn count_tree_files(
-    mut store: git.object.Store,
-    tree_oid: git.Oid,
-    prefix: str,
-    depth: u64,
-    mut map: Map<str, u64>,
-) needs { std.sys.Fs } {
+priv fn list_tree_files(mut store: git.object.Store, tree_oid: git.Oid, prefix: str, depth: u64, mut files: Vec<str>) needs { std.sys.Fs } {
     if depth > MAX_TREE_DEPTH { return }
     let .Some(tree) = (try store.read_tree(tree_oid)).ok() else { return }
-    let dir_key: str = if prefix.is_empty() {
-        ""
-    } else {
-        let top = top_folder(prefix)
-        let first = if top.is_empty() { prefix.clone() } else { top }
-        let sub = sub_folder(prefix)
-        if sub.is_empty() { first } else { "${first}/${sub}" }
-    }
-    let file_hits: u64 = 0u64
     for entry in tree.entries {
+        let path = if prefix.is_empty() { entry.name.clone() } else { "${prefix}/${entry.name}" }
         if entry.is_dir() {
-            let next_prefix = if prefix.is_empty() {
-                entry.name.clone()
-            } else {
-                "${prefix}/${entry.name}"
-            }
-            count_tree_files(mut store, entry.oid, next_prefix, depth + 1u64, mut map)
+            list_tree_files(mut store, entry.oid, path, depth + 1u64, mut files)
         } else if entry.is_file() || entry.is_symlink() || entry.is_gitlink() {
-            file_hits += 1u64
+            files.push(path)
         }
-    }
-    if file_hits > 0u64 {
-        let prev = map.lookup(dir_key) ?? 0u64
-        map.insert(dir_key, prev + file_hits)
     }
 }
 
-/// Paths that differ from the first parent. A shallow clone leaves out the parents of its oldest commits, so those return no paths.
-priv fn changed_files(mut store: git.object.Store, commit: git.object.Commit) -> Vec<str> needs { std.sys.Fs } {
+priv fn file_change(kind: git.diff.DeltaKind) -> FileChange {
+    match kind {
+        .Added => .Added
+        .Deleted => .Deleted
+        _ => .Modified
+    }
+}
+
+/// Files that differ from the first parent. A shallow clone leaves out the parents of its oldest commits, so those return no files.
+priv fn changed_files(mut store: git.object.Store, commit: git.object.Commit) -> Vec<git.diff.FileDiff> needs { std.sys.Fs } {
     let before: Option<git.Oid> = .None
     if !commit.parents.is_empty() {
         let .Some(parent) = (try store.read_commit(commit.parents[0u64])).ok() else { return [] }
         before = .Some(parent.tree)
     }
-    let diffs = (try git.diff.diff_trees(mut store, before, .Some(commit.tree), git.diff.TreeDiffOptions.default())).ok()
-    let .Some(found) = diffs else { return [] }
-    [d.path.clone() for d in found]
+    (try git.diff.diff_trees(mut store, before, .Some(commit.tree), git.diff.TreeDiffOptions.default())).ok() ?? []
 }
 
 priv fn open_repo(start_path: str) -> git.Repo needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
@@ -238,7 +221,7 @@ priv fn read_mailmap(repo: git.Repo, mut store: git.object.Store, tree_oid: git.
     (try std.text.from_utf8_slice(blob.view_of())).ok().unwrap_or("")
 }
 
-/// Loads up to 100 latest commits and tracked directory file counts from a local Git repository.
+/// Loads up to 100 latest commits and the paths in the latest one from a local Git repository.
 pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
     let repo = open_repo(start_path)?
     let store = git.object.Store.open(repo)?
@@ -279,7 +262,6 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
             date_label: "01 JAN 1970",
             is_demo: false,
             events: [],
-            counts: [],
             commit_url,
         }
     }
@@ -298,16 +280,8 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
     let mailmap = if !entries.is_empty() { read_mailmap(repo, mut store, entries[0u64].commit.tree) } else { "" }
     let aliases = parse_mailmap(mailmap)
 
-    // Count files in HEAD tree
-    let count_map = Map.new<str, u64>()
-    if !entries.is_empty() {
-        count_tree_files(mut store, entries[0u64].commit.tree, "", 0u64, mut count_map)
-    }
-    let counts: Vec<DirCount> = []
-    for k in count_map.keys_view() {
-        let v = count_map.lookup(k) ?? 0u64
-        counts.push(DirCount { path: k.clone(), count: v })
-    }
+    let tracked: Vec<str> = []
+    if !entries.is_empty() { list_tree_files(mut store, entries[0u64].commit.tree, "", 0u64, mut tracked) }
 
     // Convert commits into chronological order (oldest -> newest)
     let n = entries.len()
@@ -321,6 +295,7 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
         let (name, email) = canonical_person(aliases.view_of(), ent.commit.author.name, ent.commit.author.email)
         let author = if name.is_empty() { "unknown" } else { name }
         let subj = if ent.commit.summary.is_empty() { "(no message)" } else { ent.commit.summary.clone() }
+        let diffs = changed_files(mut store, ent.commit)
         events.push(CommitEvent {
             sha: ent.oid.short_hex(7u64),
             full_sha: ent.oid.to_hex(),
@@ -329,7 +304,8 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
             time_utc: time_lbl,
             date_label: date_lbl,
             subject: subj,
-            files: changed_files(mut store, ent.commit),
+            files: [d.path.clone() for d in diffs],
+            changes: [file_change(d.kind) for d in diffs],
         })
     }
 
@@ -340,7 +316,7 @@ pub fn load_git_repo(start_path: str) -> RepoDataset needs { std.sys.Fs } fails 
         date_label: latest_date,
         is_demo: false,
         events,
-        counts,
+        tracked,
         commit_url,
     }
 }

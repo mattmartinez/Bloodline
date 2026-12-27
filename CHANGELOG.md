@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+The body now grows and shrinks with the repository.
+
+### Growth
+
+- A folder sprouts with its first file, thickens as files arrive, and withers when they are deleted. Its artery is widest when the folder holds the most files it ever does.
+- Growth follows the pulse of the commit out from the heart. Scrubbing the waveform shows the finished body at once.
+- Each small dot in a folder is one file. Before, small folders had extra dots, so this repository showed 224 folder dots for 12 files in subfolders.
+- A new file lights up when growth reaches it. A deleted file shows an empty ring until the next commit.
+- Files from before the first loaded commit are there from the start. The latest commit always shows the files in its tree.
+- A deleted folder has an artery while its files exist, unless 13 folders that still exist need one.
+- The folder tooltip counts the files at the current commit. Before, it always counted the latest ones.
+- The demo does not grow, because its snapshot does not say which files a commit adds or deletes.
+
+### Speed
+
+- A commit redraws only the parts of the body that it changes.
+- Glow and shadow are drawn four pixels at a time. On a synthetic repository with 3,699 files at 2560 by 1632 pixels, a typical frame drops from 13.5 to 7.3 milliseconds, and the first picture from 371 to 184 milliseconds.
+- The first frame of a commit takes a little longer, because it also changes the body. In the same test it goes from 19 to 21 milliseconds. A commit that changes several folders takes up to 77 milliseconds, and starting over after the last commit takes about 170.
+
+### Building
+
+- `package.blood` names Blood 0.0.20, so Blood 0.0.21 and 0.0.22 hand over to it. Before, they refused to check or build Bloodline. Blood 0.0.23 and 0.0.24 still refuse unless `BLOOD_TOOLCHAIN=0.0.20` is set.
+
 ## v0.1.1
 
 This release fixes wrong pictures, slow frames, and ignored command-line mistakes.

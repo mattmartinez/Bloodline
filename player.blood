@@ -2,6 +2,8 @@
 namespace bloodline
 
 pub const COMMIT_PERIOD_SEC: f64 = 3.15
+/// A pulse reaches the end of its artery this many times within one commit's period.
+pub const PULSE_SPEED: f64 = 1.8
 pub const ACT_NONE: i32 = 0
 pub const ACT_TOGGLE_FULLSCREEN: i32 = 1
 pub const ACT_EXIT_FULLSCREEN: i32 = 2
@@ -10,15 +12,18 @@ pub const ACT_OPEN_COMMIT_URL: i32 = 3
 pub struct Player {
     pub ds: RepoDataset
     pub m: UiMetrics
-    pub plate: Canvas
+    pub growth: Growth
+    pub body: Body
     pub frame: Canvas
     pub lit: Canvas
     /// The commit whose arteries `lit` shows.
     pub lit_for: Option<u64>
-    pub clusters: Vec<Cluster>
-    pub lookup: Map<str, u64>
-    pub ambient: Vec<AmbientSpark>
-    pub file_points: Map<str, FilePoint>
+    /// The body before the current commit, for as long as growth still spreads over it.
+    pub past: Canvas
+    pub growing: Change
+    pub living: LivingSparks
+    /// Growth spreads only when playback or a step reaches the commit. A jump shows it at once.
+    pub jumped: bool
     pub labels: Vec<LabelBox>
     pub active_files: Vec<ActiveFileHit>
     pub sha_rect: RectF
@@ -46,21 +51,23 @@ pub struct Player {
 
 pub fn Player.new(move ds: RepoDataset, win_w: f64, win_h: f64, scale: f64, start_commit: u64, start_progress: f64, playing: bool) -> Player {
     let m = compute_metrics(win_w, win_h, scale)
-    let (plate, clusters, lookup, ambient, file_points) = bake_plate(ds, m)
-    let frame = Canvas.new(m.pix_w, m.pix_h)
     let n = ds.events.len()
     let clamped_commit = if n == 0u64 { 0u64 } else if start_commit >= n { n - 1u64 } else { start_commit }
+    let growth = plan_growth(ds)
+    let body = Body.new(ds, mut growth, m, clamped_commit)
+    let living = LivingSparks { now: body.living_sparks() }
     Player {
         ds,
         m,
-        plate,
-        frame,
+        growth,
+        body,
+        frame: Canvas.new(m.pix_w, m.pix_h),
         lit: Canvas.new(m.pix_w, m.pix_h),
         lit_for: .None,
-        clusters,
-        lookup,
-        ambient,
-        file_points,
+        past: Canvas.new(m.pix_w, m.pix_h),
+        growing: Change {},
+        living,
+        jumped: true,
         labels: [],
         active_files: [],
         sha_rect: RectF { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
@@ -93,15 +100,13 @@ pub fn Player.resize(mut p: Player, win_w: f64, win_h: f64, scale: f64) {
         return
     }
     p.m = next_m
-    let (plate, clusters, lookup, ambient, file_points) = bake_plate(p.ds, p.m)
-    p.plate = plate
-    p.clusters = clusters
-    p.lookup = lookup
-    p.ambient = ambient
-    p.file_points = file_points
+    p.body = Body.new(p.ds, mut p.growth, p.m, p.curr)
+    p.living = LivingSparks { now: p.body.living_sparks() }
+    p.growing = Change {}
     p.frame = Canvas.new(p.m.pix_w, p.m.pix_h)
     p.lit = Canvas.new(p.m.pix_w, p.m.pix_h)
     p.lit_for = .None
+    p.past = Canvas.new(p.m.pix_w, p.m.pix_h)
     p.dirty = true
 }
 
@@ -117,8 +122,8 @@ pub fn Player.next_commit_index(p: Player, forward: bool) -> u64 {
     let n = p.ds.events.len()
     if n == 0u64 { return 0u64 }
     if p.pinned_cluster is .Some(ci) {
-        if ci < p.clusters.len() {
-            let name = p.clusters[ci].name.clone()
+        if ci < p.body.clusters.len() {
+            let name = p.body.clusters[ci].name.clone()
             for step in 1u64..=n {
                 let id = if forward {
                     (p.curr + step) % n
@@ -151,6 +156,7 @@ pub fn Player.tick(mut p: Player, dt_sec: f64) {
         if p.progress >= 1.0 {
             p.progress = p.progress - std.f64.floor(p.progress)
             p.curr = p.next_commit_index(true)
+            p.jumped = false
         }
         moved = true
     } else if p.pulse_remaining > 0.0 {
@@ -169,6 +175,7 @@ pub fn Player.skip(mut p: Player, target: i64) {
     let ni = n.to_i64()
     let idx = ((target % ni) + ni) % ni
     p.curr = idx.to_u64()
+    p.jumped = false
     p.progress = 0.02
     p.pulse_remaining = 1.05
     p.dirty = true
@@ -217,9 +224,9 @@ pub fn Player.hit_active_file(p: Player, x: f64, y: f64) -> Option<u64> {
 pub fn Player.hit_cluster(p: Player, x: f64, y: f64) -> Option<u64> {
     if y > p.m.scene_h { return .None }
     if hit_label(p.labels.view_of(), x, y) is .Some(ci) { return .Some(ci) }
-    for ci in 0u64..p.clusters.len() {
-        let cl = p.clusters[ci]
-        if cl.name.is_empty() { continue }
+    for ci in 0u64..p.body.clusters.len() {
+        let cl = p.body.clusters[ci]
+        if cl.name.is_empty() || cl.file_count == 0u64 { continue }
         let cx = p.m.scene_ox + cl.x * p.m.scene_scale
         let cy = p.m.scene_oy + cl.y * p.m.scene_scale
         if hypot_f64(x - cx, y - cy) < cl.r * p.m.scene_scale {
@@ -247,6 +254,8 @@ pub fn Player.scrub_at(mut p: Player, x: f64) {
     p.playing = false
     p.pulse_remaining = 0.0
     p.curr = if target >= n { n - 1u64 } else { target }
+    p.jumped = true
+    p.growing = Change {}
     // Land at peak visual clarity so comet spark and file rings read immediately when scrubbing
     p.progress = 0.22
     p.dirty = true
@@ -254,8 +263,8 @@ pub fn Player.scrub_at(mut p: Player, x: f64) {
 
 pub fn Player.jump_to_cluster_commit(mut p: Player, cidx: u64) {
     let n = p.ds.events.len()
-    if n == 0u64 || cidx >= p.clusters.len() { return }
-    let name = p.clusters[cidx].name.clone()
+    if n == 0u64 || cidx >= p.body.clusters.len() { return }
+    let name = p.body.clusters[cidx].name.clone()
     for step in 1u64..=n {
         let id = (p.curr + step) % n
         if commit_touches_dir(p.ds, id, name) {
@@ -430,7 +439,7 @@ pub fn Player.on_mouse_right_down(mut p: Player, x: f64, y: f64) {
             p.pinned_cluster = .None
         } else {
             p.pinned_cluster = .Some(ci)
-            if ci < p.clusters.len() && !commit_touches_dir(p.ds, p.curr, p.clusters[ci].name) {
+            if ci < p.body.clusters.len() && !commit_touches_dir(p.ds, p.curr, p.body.clusters[ci].name) {
                 p.jump_to_cluster_commit(ci)
             }
         }
@@ -496,21 +505,59 @@ pub fn Player.on_key(mut p: Player, key: i32) -> i32 {
     ACT_NONE
 }
 
+/// Brings the body to the current commit. The old one stays in `past` when growth has to spread over it.
+priv fn Player.turn_to_commit(mut p: Player) {
+    p.growing = Change {}
+    if !p.growth.steps.is_empty() && p.growth.differs(p.body.at, p.curr) {
+        if !p.jumped {
+            light_arteries(mut p.past, p.body, p.ds, p.m, p.growth, p.curr)
+            p.living.past = p.living.now.clone()
+        }
+        let change = p.body.show(p.m, p.growth, p.curr)
+        if !p.jumped { p.growing = change }
+        p.living.now = p.body.living_sparks()
+    }
+    light_arteries(mut p.lit, p.body, p.ds, p.m, p.growth, p.curr)
+    p.lit_for = .Some(p.curr)
+    p.hover_file = .None
+}
+
+/// How far growth has spread from the center of the heart, in pixels. It follows the pulses out and then opens over their folders. It is nothing once everything shows.
+priv fn Player.growth_front(p: Player) -> Option<f64> {
+    let k = p.progress * PULSE_SPEED
+    if p.growing.parts.is_empty() || k >= 1.0 { return .None }
+    let op = to_pix(p.m, p.m.origin_x, p.m.origin_y)
+    let front = p.m.heart_r * p.m.scene_scale * p.m.scale
+    for ci in p.growing.clusters {
+        if p.body.clusters[ci].path.is_empty() { continue }
+        let at = sample_path(p.body.clusters[ci].path.view_of(), k)
+        let head = to_pix(p.m, at.x, at.y)
+        front = max_f64(front, hypot_f64(head.x - op.x, head.y - op.y))
+    }
+    let far = 0.0
+    for part in p.growing.parts {
+        far = max_f64(far, hypot_f64(max_f64(op.x - part.x0.to_f64(), part.x1.to_f64() - op.x), max_f64(op.y - part.y0.to_f64(), part.y1.to_f64() - op.y)))
+    }
+    let open = clamp_f64((k - 0.8) / 0.2, 0.0, 1.0)
+    .Some(front + max_f64(0.0, far - front) * open * open)
+}
+
 pub fn Player.draw(mut p: Player) needs { Host } {
-    if p.lit_for != .Some(p.curr) {
-        light_arteries(mut p.lit, p.plate, p.ds, p.m, p.clusters.view_of(), p.lookup, p.curr)
-        p.lit_for = .Some(p.curr)
-        p.hover_file = .None
+    if p.lit_for != .Some(p.curr) { p.turn_to_commit() }
+    p.frame.copy_box(p.lit, p.frame.clip)
+    p.living.front = p.growth_front()
+    if p.living.front is .Some(front) {
+        for part in p.growing.parts {
+            p.frame.keep_beyond(p.lit, p.past, part, to_pix(p.m, p.m.origin_x, p.m.origin_y), front, 14.0 * p.m.scene_scale * p.m.scale)
+        }
     }
     let hits = render_frame(
         mut p.frame,
-        p.lit,
         p.ds,
         p.m,
-        p.clusters.view_of(),
-        p.lookup,
-        p.ambient.view_of(),
-        p.file_points,
+        p.growth,
+        p.body,
+        p.living,
         FrameView {
             t: p.t,
             curr: p.curr,

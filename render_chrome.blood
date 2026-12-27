@@ -282,6 +282,34 @@ pub struct FrameView {
     pub manual_ring_age: f64
 }
 
+/// Which sparks have a vessel to drift along. Beyond `front`, growth has not arrived yet, so `past` decides.
+pub struct LivingSparks {
+    pub now: Vec<bool>
+    pub past: Vec<bool> = []
+    /// Pixels from the center of the heart.
+    pub front: Option<f64> = .None
+}
+
+/// Whether growth still has to reach a pixel.
+priv fn beyond(m: UiMetrics, at: Pt, front: Option<f64>) -> bool {
+    let op = to_pix(m, m.origin_x, m.origin_y)
+    front is .Some(radius) && hypot_f64(at.x - op.x, at.y - op.y) > radius
+}
+
+priv fn draw_sparks(mut frame: Canvas, m: UiMetrics, sparks: [AmbientSpark], living: LivingSparks, t: f64) {
+    let unit = m.scene_scale * m.scale
+    for i in 0u64..sparks.len {
+        let sp = sparks[i]
+        let raw_z = t * (0.12 + sp.speed_u * 0.28) + sp.phase
+        let z = raw_z - std.f64.floor(raw_z)
+        let pt = sample_path(sp.path.view_of(), z)
+        if hypot_f64(pt.x - m.origin_x, pt.y - m.origin_y) < m.heart_r { continue }
+        let pp = to_pix(m, pt.x, pt.y)
+        let shows = if beyond(m, pp, living.front) { living.past[i] } else { living.now[i] }
+        if shows { frame.disk_px(pp.x, pp.y, (1.15 + sp.speed_u * 0.88) * unit, 255.0, 182.0, 146.0, 0.4 + 0.55 * std.f64.sin(z * 3.14)) }
+    }
+}
+
 priv fn cluster_commit_ordinal(ds: RepoDataset, dir_name: str, curr: u64) -> Option<u64> {
     let ord: u64 = 0u64
     for i in 0u64..ds.events.len() {
@@ -296,8 +324,9 @@ priv fn cluster_commit_ordinal(ds: RepoDataset, dir_name: str, curr: u64) -> Opt
     .None
 }
 
-pub fn light_arteries(mut lit: Canvas, plate: Canvas, ds: RepoDataset, m: UiMetrics, clusters: [Cluster], lookup: Map<str, u64>, curr: u64) needs { Host } {
-    lit.copy_from(plate)
+/// Copies the plate and lights every artery that the commit pulses through.
+pub fn light_arteries(mut lit: Canvas, body: Body, ds: RepoDataset, m: UiMetrics, growth: Growth, curr: u64) {
+    lit.copy_box(body.plate, lit.clip)
     if curr >= ds.events.len() { return }
     let unit = m.scene_scale * m.scale
     let op = to_pix(m, m.origin_x, m.origin_y)
@@ -305,9 +334,8 @@ pub fn light_arteries(mut lit: Canvas, plate: Canvas, ds: RepoDataset, m: UiMetr
     let hmask = HeartMask { active: true, x: op.x, y: op.y, r2: hr * hr }
     let seen = Set.new<u64>()
     for f in ds.events[curr].files {
-        let cidx = cluster_index(clusters, lookup, f)
-        let cl = clusters[cidx]
-        if cl.path.is_empty() || !seen.insert(cidx) { continue }
+        let cl = body.clusters[growth.cluster_of(f)]
+        if cl.path.is_empty() || cl.file_count == 0u64 || !seen.insert(cl.idx) { continue }
         let path_pix = pts_to_pix(m, cl.path.view_of())
         let shadow_r: Vec<f64> = Vec.with_capacity<f64>(path_pix.len())
         for _ in 0u64..path_pix.len() { shadow_r.push(1.5 * unit) }
@@ -320,7 +348,7 @@ pub fn light_arteries(mut lit: Canvas, plate: Canvas, ds: RepoDataset, m: UiMetr
 priv fn draw_heart_pulse(mut frame: Canvas, m: UiMetrics, progress: f64) {
     let unit = m.scene_scale * m.scale
     let op = to_pix(m, m.origin_x, m.origin_y)
-    let out = clamp_f64(progress * 1.8, 0.0, 1.0)
+    let out = clamp_f64(progress * PULSE_SPEED, 0.0, 1.0)
     let heat = 1.0 - out
     frame.glow_px(op.x, op.y, (m.heart_r + 40.0) * unit, 255.0, 90.0, 80.0, 0.25 + 0.3 * heat)
     frame.blood_drop_px(op.x, op.y, (m.heart_r / 46.0) * unit, 255.0, 244.0, 233.0, 0.0, 0.0, 0.0, 0.0)
@@ -332,7 +360,7 @@ priv fn draw_artery_pulse(mut frame: Canvas, m: UiMetrics, cl: Cluster, t: f64, 
     let unit = m.scene_scale * m.scale
     let op = to_pix(m, m.origin_x, m.origin_y)
     let hr = m.heart_r * unit
-    let k = clamp_f64(progress * 1.8, 0.0, 1.0)
+    let k = clamp_f64(progress * PULSE_SPEED, 0.0, 1.0)
     if k < 1.0 {
         let tail: Vec<Pt> = Vec.with_capacity<Pt>(19u64)
         for i in 0u64..19u64 {
@@ -354,45 +382,48 @@ priv fn draw_artery_pulse(mut frame: Canvas, m: UiMetrics, cl: Cluster, t: f64, 
     frame.disk_px(cp.x, cp.y, 5.0 * unit, 255.0, 246.0, 237.0, 1.0)
 }
 
-/// Draws the line from a folder's hub along its branch to one file.
-priv fn draw_file_trace(mut frame: Canvas, m: UiMetrics, cl: Cluster, fp: FilePoint, width: f64, alpha: f64) {
+/// Draws the line from a folder's center along a branch to one file.
+priv fn draw_file_trace(mut frame: Canvas, m: UiMetrics, cl: Cluster, dot: Dot, width: f64, alpha: f64) {
     let trace: Vec<Pt> = [to_pix(m, cl.x, cl.y)]
-    let start_i: u64 = if fp.branch.len() > 22u64 { 22u64 } else { 0u64 }
-    for bi in start_i..fp.branch.len() { trace.push(to_pix(m, fp.branch[bi].x, fp.branch[bi].y)) }
-    trace.push(to_pix(m, fp.x, fp.y))
+    let branch = cl.hubs[dot.hub].branch.view_of()
+    for i in 22u64..branch.len { trace.push(to_pix(m, branch[i].x, branch[i].y)) }
+    trace.push(to_pix(m, dot.at.x, dot.at.y))
     frame.polyline_px(trace.view_of(), width, 255.0, 124.0, 103.0, alpha, HeartMask.none())
 }
 
-/// Lights every file the commit touches and returns where each one is. Marks shrink on big commits so they stay readable.
+/// Lights every file the commit touches and returns where each one is. Marks shrink on big commits so they stay readable. A deleted file is only a ring, and a new file waits until growth reaches it.
 priv fn draw_touched_files(
     mut frame: Canvas,
     m: UiMetrics,
     clusters: [Cluster],
-    lookup: Map<str, u64>,
-    file_points: Map<str, FilePoint>,
-    files: [str],
+    ev: CommitEvent,
+    spots: [Option<Spot>],
+    front: Option<f64>,
     progress: f64,
     hover_file: Option<u64>,
 ) -> Vec<ActiveFileHit> {
     let hits: Vec<ActiveFileHit> = []
     let amp = std.f64.sin(PI * (progress * 0.75 + 0.15))
-    let crowd = file_crowd_scale(files.len)
+    let crowd = file_crowd_scale(spots.len)
     let ring_r = 9.0 + 12.0 * progress
-    for fi in 0u64..files.len {
-        let .Some(fp) = file_points.get_view(files[fi]) else { continue }
-        let on_rim = fp.branch.is_empty()
+    for fi in 0u64..spots.len {
+        let .Some(spot) = spots[fi] else { continue }
+        let cl = clusters[spot.cluster]
+        let on_rim = cl.path.is_empty()
         let unit = m.scene_scale * m.scale * crowd * (if on_rim { 0.5 } else { 1.0 })
-        let at = to_pix(m, fp.x, fp.y)
-        let cl = clusters[cluster_index(clusters, lookup, files[fi])]
+        let dot = cl.dots[spot.dot]
+        let at = to_pix(m, dot.at.x, dot.at.y)
+        if ev.change(fi) == .Added && beyond(m, at, front) { continue }
+        let core = if ev.change(fi) == .Deleted { 0.0 } else { 1.0 }
         if hover_file == .Some(fi) {
-            if !on_rim { draw_file_trace(mut frame, m, cl, fp, 2.4 * unit, 0.96) }
+            if !on_rim { draw_file_trace(mut frame, m, cl, dot, 2.4 * unit, 0.96) }
             frame.glow_px(at.x, at.y, 44.0 * unit, 255.0, 50.0, 25.0, 1.0)
-            frame.disk_px(at.x, at.y, 5.6 * unit, 255.0, 247.0, 213.0, 1.0)
+            frame.disk_px(at.x, at.y, 5.6 * unit, 255.0, 247.0, 213.0, core)
             frame.ring_px(at.x, at.y, ring_r * unit, 2.0 * unit, 255.0, 236.0, 220.0, 1.0)
         } else {
-            if !on_rim && files.len <= MAX_TRACED_FILES { draw_file_trace(mut frame, m, cl, fp, 1.6 * unit, 0.73 * amp) }
+            if !on_rim && spots.len <= MAX_TRACED_FILES { draw_file_trace(mut frame, m, cl, dot, 1.6 * unit, 0.73 * amp) }
             frame.glow_px(at.x, at.y, 35.0 * unit, 255.0, 50.0, 25.0, 0.95 * amp)
-            frame.disk_px(at.x, at.y, 4.5 * unit, 255.0, 247.0, 213.0, 1.0)
+            frame.disk_px(at.x, at.y, 4.5 * unit, 255.0, 247.0, 213.0, core)
             frame.ring_px(at.x, at.y, ring_r * unit, 1.35 * unit, 255.0, 171.0, 145.0, 1.0)
         }
         hits.push(ActiveFileHit { file_idx: fi, x: at.x / m.scale, y: at.y / m.scale })
@@ -434,19 +465,21 @@ priv fn draw_identity(mut frame: Canvas, ds: RepoDataset, m: UiMetrics) needs { 
     }
 }
 
-/// Renders one complete animated frame (circulatory pulse, particles, labels, header, footer, tooltip).
+/// What the pointer is told about a folder.
+priv fn folder_tip(ds: RepoDataset, cl: Cluster, curr: u64, pinned: bool) -> str {
+    let files = if cl.file_count == 1u64 { "file" } else { "files" }
+    let commits = if cl.commit_count == 1u64 { "commit" } else { "commits" }
+    let ordinal = match cluster_commit_ordinal(ds, cl.name, curr) {
+        .Some(ord) => " · ${ord}/${cl.commit_count}"
+        .None => ""
+    }
+    "/${cl.name} · ${format_commas(cl.file_count)} ${files} · ${cl.commit_count} ${commits}${ordinal}${if pinned { " · pinned" } else { "" }}"
+}
+
+/// Draws everything that moves over the lit body in `frame` (pulses, sparks, labels, header, footer, tooltip).
 /// Returns updated hit regions for interactive picking.
-pub fn render_frame(
-    mut frame: Canvas,
-    plate: Canvas,
-    ds: RepoDataset,
-    m: UiMetrics,
-    clusters: [Cluster],
-    lookup: Map<str, u64>,
-    ambient: [AmbientSpark],
-    file_points: Map<str, FilePoint>,
-    fv: FrameView,
-) -> FrameHitData needs { Host } {
+pub fn render_frame(mut frame: Canvas, ds: RepoDataset, m: UiMetrics, growth: Growth, body: Body, living: LivingSparks, fv: FrameView) -> FrameHitData needs { Host } {
+    let clusters = body.clusters.view_of()
     let t = fv.t
     let curr = fv.curr
     let progress = fv.progress
@@ -459,7 +492,6 @@ pub fn render_frame(
     let hover_y = fv.hover_y
     let show_tip = fv.show_tip
     let hover_btn = fv.hover_btn
-    frame.copy_from(plate)
     let unit = m.scene_scale * m.scale
     let op = to_pix(m, m.origin_x, m.origin_y)
 
@@ -479,16 +511,7 @@ pub fn render_frame(
     }
 
     // 2. Continuously drifting ambient sparks along vessels (clipped outside heart)
-    for sp in ambient {
-        let raw_z = t * (0.12 + sp.speed_u * 0.28) + sp.phase
-        let z = raw_z - std.f64.floor(raw_z)
-        let pt = sample_path(sp.path.view_of(), z)
-        if hypot_f64(pt.x - m.origin_x, pt.y - m.origin_y) < m.heart_r { continue }
-        let pp = to_pix(m, pt.x, pt.y)
-        let rad = (1.15 + sp.speed_u * 0.88) * unit
-        let alpha = 0.4 + 0.55 * std.f64.sin(z * 3.14)
-        frame.disk_px(pp.x, pp.y, rad, 255.0, 182.0, 146.0, alpha)
-    }
+    draw_sparks(mut frame, m, body.sparks.view_of(), living, t)
 
     // 3. Active commit arteries, comet pulse, and glowing affected files
     let lit_indices = Set.new<u64>()
@@ -496,7 +519,7 @@ pub fn render_frame(
     if curr < ds.events.len() {
         let files = ds.events[curr].files.view_of()
         for f in files {
-            let cidx = cluster_index(clusters, lookup, f)
+            let cidx = growth.cluster_of(f)
             if !lit_indices.insert(cidx) { continue }
             if clusters[cidx].path.is_empty() {
                 draw_heart_pulse(mut frame, m, progress)
@@ -504,7 +527,7 @@ pub fn render_frame(
                 draw_artery_pulse(mut frame, m, clusters[cidx], t, progress)
             }
         }
-        active_files = draw_touched_files(mut frame, m, clusters, lookup, file_points, files, progress, hover_file)
+        active_files = draw_touched_files(mut frame, m, clusters, ds.events[curr], growth.spots[curr].view_of(), living.front, progress, hover_file)
     }
 
     // 4. Directory pill labels with thin leader lines
@@ -522,7 +545,8 @@ pub fn render_frame(
     let em_px = em * m.scale
     for ci in 0u64..clusters.len {
         let cl = clusters[ci]
-        if cl.name.is_empty() || cl.idx >= max_labels { continue }
+        if cl.name.is_empty() || (cl.file_count == 0u64 && !lit_indices.contains(ci)) { continue }
+        if labels.len() == max_labels || (m.compact_canvas && cl.idx >= max_labels) { break }
         let is_focus = match focus_cluster {
             .Some(fc) => fc == ci
             .None => false
@@ -773,20 +797,7 @@ pub fn render_frame(
         }
     } else if show_tip {
         if focus_cluster is .Some(ci) {
-            if ci < clusters.len && !clusters[ci].name.is_empty() {
-                let cl = clusters[ci]
-                let fc_s = format_commas(cl.file_count)
-                let csuf = if cl.commit_count == 1u64 { "" } else { "s" }
-                let pin_tag = match pinned_cluster {
-                    .Some(pc) if pc == ci => " · pinned"
-                    _ => ""
-                }
-                let ord_tag = match cluster_commit_ordinal(ds, cl.name, curr) {
-                    .Some(ord) => " · ${ord}/${cl.commit_count}"
-                    .None => ""
-                }
-                tip_txt = "/${cl.name} · ${fc_s} files · ${cl.commit_count} commit${csuf}${ord_tag}${pin_tag}"
-            }
+            if ci < clusters.len && !clusters[ci].name.is_empty() { tip_txt = folder_tip(ds, clusters[ci], curr, pinned_cluster == .Some(ci)) }
         }
     }
     if !tip_txt.is_empty() {

@@ -14,13 +14,10 @@ test "lcg rng matches javascript reference sequence" {
     assert rng2.next() == b
 }
 
-test "top_folder and sub_folder split paths cleanly" {
+test "top_folder is the first part of a path" {
     assert top_folder("pkg/bsqlite/storage/snapshot_guard.blood") == "pkg"
-    assert sub_folder("pkg/bsqlite/storage/snapshot_guard.blood") == "bsqlite"
     assert top_folder("README.md") == ""
-    assert sub_folder("README.md") == ""
     assert top_folder(".github/workflows/ci.yml") == ".github"
-    assert sub_folder(".github/workflows/ci.yml") == "workflows"
 }
 
 test "format_commas formats numbers accurately" {
@@ -108,7 +105,7 @@ test "player stepping, rate cycling, scrubbing, and keyboard controls" {
     let ds = demo_dataset()
     let p = Player.new(move ds, 728.0, 486.0, 1.0, 60u64, 0.19, true)
     assert p.curr == 60u64
-    assert p.clusters.len() == 14u64
+    assert p.body.clusters.len() == 14u64
     assert p.playing
 
     // Space toggles playback
@@ -149,8 +146,8 @@ test "player stepping, rate cycling, scrubbing, and keyboard controls" {
     assert p.manual_ring_age == 0.0
 
     // Right-clicking a cluster pins its commit stream, and Escape clears the pin
-    let cx = p.m.scene_ox + p.clusters[0u64].x * p.m.scene_scale
-    let cy = p.m.scene_oy + p.clusters[0u64].y * p.m.scene_scale
+    let cx = p.m.scene_ox + p.body.clusters[0u64].x * p.m.scene_scale
+    let cy = p.m.scene_oy + p.body.clusters[0u64].y * p.m.scene_scale
     p.on_mouse_right_down(cx, cy)
     assert p.pinned_cluster is .Some(0u64)
     let _ = p.on_key(KEY_ESCAPE)
@@ -163,23 +160,22 @@ priv fn commit(files: Vec<str>) -> CommitEvent {
 
 /// A repository with 15 folders of 2 files each and 3 root files.
 priv fn small_repo(move events: Vec<CommitEvent>, commit_url: str) -> RepoDataset {
-    let counts: Vec<DirCount> = [DirCount { path: "", count: 3u64 }]
-    for i in 0u64..15u64 { counts.push(DirCount { path: "dir${i}", count: 2u64 }) }
-    RepoDataset { owner: "o", repo: "r", branch: "main", date_label: "", is_demo: false, events, counts, commit_url: commit_url.clone() }
+    let tracked: Vec<str> = ["LICENSE", "README.md", "package.blood"]
+    for i in 0u64..15u64 { tracked.append_move(["dir${i}/a", "dir${i}/b"]) }
+    RepoDataset { owner: "o", repo: "r", branch: "main", date_label: "", is_demo: false, events, tracked, commit_url: commit_url.clone() }
 }
 
 test "folders without an artery belong to the heart" {
-    let ds = small_repo([commit(["gone/a", "gone/b", "gone/c", "README.md"])], "")
-    let (clusters, lookup) = build_clusters(ds, false)
-    let heart = clusters.len() - 1u64
-    assert clusters.len() == 14u64
-    assert clusters[heart].name == ""
-    assert !lookup.contains("gone")
-    assert cluster_index(clusters.view_of(), lookup, "gone/a") == heart
-    assert cluster_index(clusters.view_of(), lookup, "README.md") == heart
-    let without_artery = [i for i in 0u64..15u64 if cluster_index(clusters.view_of(), lookup, "dir${i}/x") == heart]
+    let growth = plan_growth(small_repo([commit(["gone/a", "gone/b", "gone/c", "README.md"])], ""))
+    let heart = growth.names.len() - 1u64
+    assert growth.names.len() == 14u64
+    assert growth.names[heart] == ""
+    assert !growth.lookup.contains("gone")
+    assert growth.cluster_of("gone/a") == heart
+    assert growth.cluster_of("README.md") == heart
+    let without_artery = [i for i in 0u64..15u64 if growth.cluster_of("dir${i}/x") == heart]
     assert without_artery.len() == 2u64
-    assert lookup.lookup("dir0") == .Some(cluster_index(clusters.view_of(), lookup, "dir0/x"))
+    assert growth.lookup.lookup("dir0") == .Some(growth.cluster_of("dir0/x"))
 }
 
 test "a big commit lights every file that has an artery or belongs to the root" {

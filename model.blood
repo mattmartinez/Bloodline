@@ -1,6 +1,10 @@
 /// Core data structures for Bloodline repositories, vascular layout, and UI geometry.
 namespace bloodline
 
+/// What a commit does to a file.
+@derive(Copy, Eq)
+pub enum FileChange { Modified, Added, Deleted }
+
 pub struct CommitEvent {
     pub sha: str
     pub author: str
@@ -10,7 +14,11 @@ pub struct CommitEvent {
     pub date_label: str
     pub subject: str
     pub files: Vec<str>
+    /// One entry for each of `files`. The demo leaves it empty, because its snapshot holds only paths.
+    pub changes: Vec<FileChange> = []
 }
+
+pub fn CommitEvent.change(ev: CommitEvent, file: u64) -> FileChange { ev.changes.get(file) ?? .Modified }
 
 pub struct DirCount {
     pub path: str
@@ -24,23 +32,73 @@ pub struct RepoDataset {
     pub date_label: str
     pub is_demo: bool
     pub events: Vec<CommitEvent>
-    pub counts: Vec<DirCount>
+    /// Every path in the latest commit. The demo leaves it empty and gives `counts` instead.
+    pub tracked: Vec<str> = []
+    pub counts: Vec<DirCount> = []
     /// Start of a commit's web address, or empty when the remote has no web page.
     pub commit_url: str = ""
 }
 
-pub struct FilePoint {
-    pub x: f64
-    pub y: f64
-    pub branch: Vec<Pt>
+/// One dot of a cluster. A dot stands for one file, except on a crowded heart, where files share dots.
+@derive(Copy, Eq)
+pub struct Spot {
+    pub cluster: u64
+    pub dot: u64
 }
 
 pub struct AmbientSpark {
     pub path: Vec<Pt>
     pub phase: f64
     pub speed_u: f64
+    pub cluster: u64
+    /// The spark shows once the folder is fuller than this.
+    pub from: f64 = 0.0
+    /// The hub whose branch the spark follows, unless it stays on the artery.
+    pub hub: Option<u64> = .None
 }
 
+@derive(Copy)
+pub struct Speck {
+    pub at: Pt
+    pub r: f64
+}
+
+pub struct Hairline {
+    pub path: Vec<Pt>
+    pub alpha: f64
+    pub width: f64
+    pub specks: Vec<Speck>
+}
+
+pub struct Twig {
+    pub path: Vec<Pt>
+    pub tip: Pt
+    pub width: f64
+    pub tip_r: f64
+}
+
+/// A small center inside a folder, joined to the artery by a branch.
+pub struct Hub {
+    pub at: Pt
+    pub r: f64
+    pub tone: f64
+    pub node_r: f64
+    pub width: f64
+    pub branch: Vec<Pt>
+    pub vessels: Vec<Vec<Pt>>
+    pub covers: PixBox = PixBox {}
+}
+
+@derive(Copy)
+pub struct Dot {
+    pub at: Pt
+    pub size: f64
+    pub bright: f64 = 0.0
+    pub hub: u64 = 0
+    pub covers: PixBox = PixBox {}
+}
+
+/// One folder, or the heart. Its shape stays the same for the whole history. `alive` and `file_count` follow the commit on screen.
 pub struct Cluster {
     pub name: str
     pub x: f64
@@ -50,12 +108,20 @@ pub struct Cluster {
     pub l: f64
     pub lx: f64
     pub ly: f64
-    pub file_count: u64
-    pub visual_count: u64
     pub commit_count: u64
     pub idx: u64
-    pub path: Vec<Pt>
-    pub file_pts: Vec<FilePoint>
+    pub path: Vec<Pt> = []
+    pub hairlines: Vec<Hairline> = []
+    pub twigs: Vec<Twig> = []
+    pub hubs: Vec<Hub> = []
+    pub dots: Vec<Dot> = []
+    pub file_count: u64 = 0
+    /// Files at each dot.
+    pub alive: Vec<u64>
+    /// Every pixel the fully grown artery covers.
+    pub artery_covers: PixBox = PixBox {}
+    /// Every pixel the fully grown folder covers without its artery.
+    pub covers: PixBox = PixBox {}
 }
 
 @derive(Copy)
